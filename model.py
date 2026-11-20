@@ -1,0 +1,392 @@
+from __future__ import annotations
+
+import csv
+import io
+import json
+import re
+import sqlite3
+from collections import defaultdict
+from contextlib import contextmanager
+from datetime import date, datetime
+from pathlib import Path
+
+ROBOT_HOST = '192.168.111.220'
+ROBOT_USER = 'fiveages'
+ROBOT_ROOT = '/home/fiveages/Project/FiveAges/upper-manager/modules/grasp_and_place/execution_records'
+COLORS = ('黄色', '蓝色', '灰色', '未知')
+PICK_METHODS = ('双臂直抓', '侧拉式抓')
+PLACE_METHODS = ('双臂直放', '侧推式放')
+OUTCOMES = ('待确认', '放置成功', '放置失败', '异常')
+QUALITY = ('未确认', '到位', '未到位', '未放置')
+ISSUES = ('放偏', '放错格', '抓取失败', '放置中断', '目标位置占用', '感知／定位异常', '放置后执行异常', '其他')
+DIRECTIONS = ('前', '后', '左', '右', '多方向', '方向未记录')
+CAPTURE = re.compile(r'(?P<time>\d{2}-\d{2}-\d{2}-\d{6})_(?P<pick>\d+-\d+-\d+)_to_(?P<place>\d+-\d+-\d+)')
+SLOT = re.compile(r'[1-9]\d{0,2}-[1-9]\d{0,2}-[1-9]\d{0,2}')
+VERIFIED_TASKS = {'05', '06', '09', '10', '13', '14'}
+
+
+def templates():
+    return [
+        {'number': f'{group * 4 + index:02}', 'pick': f'{row}-{src}-{4-group}',
+         'place': f'{row}-{dst}-{group+1}', 'verified': f'{group * 4 + index:02}' in VERIFIED_TASKS}
+        for group in range(4)
+        for index, (row, src, dst) in enumerate(((1, 2, 1), (2, 2, 1), (1, 1, 2), (2, 1, 2)), 1)
+    ]
+
+
+def now():
+    return datetime.now().isoformat(timespec='seconds')
+
+
+def day_string(value):
+    value = str(value)
+    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', value):
+        raise ValueError('日期格式应为 YYYY-MM-DD')
+    return date.fromisoformat(value).isoformat()
+
+
+def timestamp(value):
+    return datetime.fromisoformat(value).replace(tzinfo=None).isoformat(timespec='microseconds')
+
+
+def slot_value(slot):
+    try:
+        value = '-'.join(str(int(v)) for v in (slot['row'], slot.get('col', slot.get('column')), slot['layer']))
+        return value if SLOT.fullmatch(value) else ''
+    except (KeyError, TypeError, ValueError):
+        return ''
+
+
+def number_from_id(task_id):
+    suffix = re.search(r'(?:^|-)(\d+)$', task_id)
+    return f'{int(suffix[1]):02}' if suffix else ''
+
+
+def source_record(day, directory, doc, unreadable=False):
+    capture = CAPTURE.fullmatch(directory)
+    task = doc.get('task') or {}
+    pick, place = (doc.get(key) or {} for key in ('pick', 'place'))
+    start = ''
+    if doc.get('started_at') or pick.get('started_at'):
+        try:
+            start = timestamp(doc.get('started_at') or pick['started_at'])
+        except (TypeError, ValueError):
+            pass
+    if not start and capture:
+        try:
+            start = datetime.strptime(f'{day} {capture["time"]}', '%Y-%m-%d %H-%M-%S-%f').isoformat()
+        except ValueError:
+            pass
+    pick_slot, place_slot = (task.get(f'{name}_slot') or {} for name in ('pick', 'place'))
+    source_warnings = []
+    if unreadable:
+        source_warnings.append('task.json 暂不可读，时间及格位来自目录名')
+    a, b = slot_value(pick_slot), slot_value(place_slot)
+    if capture:
+        if (a and a != capture['pick']) or (b and b != capture['place']):
+            source_warnings.append('JSON 格位与目录名不一致，需核对')
+        a, b = a or capture['pick'], b or capture['place']
+    result_pick, result_place = (x.get('result') or {} for x in (pick, place))
+    return {'source': directory, 'source_time': start, 'task_id': str(task.get('task_id') or ''),
+            'task_number': number_from_id(str(task.get('task_id') or '')), 'pick_slot': a, 'place_slot': b,
+            'robot_pallet': str(place_slot.get('pallet') or ''), 'robot_station': str(place_slot.get('station') or ''),
+            'job_id': str(task.get('job_id') or ''), 'pick_status': str(pick.get('status') or '未知'),
+            'place_status': str(place.get('status') or '未知'), 'robot_pick_code': str(result_pick.get('code') or ''),
+            'robot_place_code': str(result_place.get('code') or ''),
+            'robot_message': ' / '.join(str(x.get('message')) for x in (result_pick, result_place) if x.get('message')),
+            'source_warning': '；'.join(source_warnings), 'source_ready': int(bool(doc))}
+
+
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS phases (
+ id INTEGER PRIMARY KEY, day TEXT NOT NULL, name TEXT NOT NULL, pick_method TEXT NOT NULL,
+ place_method TEXT NOT NULL, conditions TEXT NOT NULL, started TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rounds (
+ id INTEGER PRIMARY KEY, day TEXT NOT NULL, name TEXT NOT NULL, started TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS records (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT NOT NULL, seq INTEGER NOT NULL,
+ occurred TEXT NOT NULL, phase_id INTEGER NOT NULL REFERENCES phases(id),
+ round_id INTEGER NOT NULL REFERENCES rounds(id),
+ task_number TEXT NOT NULL DEFAULT '', pick_slot TEXT NOT NULL DEFAULT '', place_slot TEXT NOT NULL DEFAULT '',
+ pallet TEXT NOT NULL DEFAULT '', actual_slot TEXT NOT NULL DEFAULT '',
+ occupancy TEXT NOT NULL DEFAULT '', pick_method TEXT NOT NULL, place_method TEXT NOT NULL,
+ color TEXT NOT NULL DEFAULT '未知', lower_color TEXT NOT NULL DEFAULT '',
+ outcome TEXT NOT NULL DEFAULT '待确认', quality TEXT NOT NULL DEFAULT '未确认',
+ issue TEXT NOT NULL DEFAULT '', direction TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
+ notes TEXT NOT NULL DEFAULT '', incident TEXT NOT NULL DEFAULT '', edited INTEGER NOT NULL DEFAULT 0,
+ source TEXT, source_time TEXT NOT NULL DEFAULT '', task_id TEXT NOT NULL DEFAULT '', job_id TEXT NOT NULL DEFAULT '',
+ robot_pallet TEXT NOT NULL DEFAULT '', robot_station TEXT NOT NULL DEFAULT '',
+ pick_status TEXT NOT NULL DEFAULT '未知', place_status TEXT NOT NULL DEFAULT '未知',
+ robot_pick_code TEXT NOT NULL DEFAULT '', robot_place_code TEXT NOT NULL DEFAULT '',
+ robot_message TEXT NOT NULL DEFAULT '', source_warning TEXT NOT NULL DEFAULT '', source_ready INTEGER NOT NULL DEFAULT 0,
+ UNIQUE(day, seq), UNIQUE(day, source)
+);
+CREATE TABLE IF NOT EXISTS evidence (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, record_id INTEGER NOT NULL REFERENCES records(id), label TEXT NOT NULL,
+ file TEXT NOT NULL, kind TEXT NOT NULL, remote_key TEXT, UNIQUE(record_id, remote_key)
+);
+'''
+
+
+class Store:
+    def __init__(self, home: Path):
+        self.home = home.resolve()
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.images = self.home / 'evidence'
+        self.images.mkdir(exist_ok=True)
+        self.db = self.home / 'records.sqlite3'
+        with self.connect() as conn:
+            conn.execute('PRAGMA journal_mode=WAL')
+            conn.executescript(SCHEMA)
+
+    @contextmanager
+    def connect(self, write=False):
+        conn = sqlite3.connect(self.db, timeout=15)
+        conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA foreign_keys=ON')
+        try:
+            if write:
+                conn.execute('BEGIN IMMEDIATE')
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def _setup(self, conn, day):
+        initial = day + 'T00:00:00'
+        if not conn.execute('SELECT 1 FROM phases WHERE day=?', (day,)).fetchone():
+            conn.execute('INSERT INTO phases(day,name,pick_method,place_method,conditions,started) VALUES (?,?,?,?,?,?)',
+                         (day, '默认阶段', PICK_METHODS[0], PLACE_METHODS[1], '', initial))
+        if not conn.execute('SELECT 1 FROM rounds WHERE day=?', (day,)).fetchone():
+            conn.execute('INSERT INTO rounds(day,name,started) VALUES (?,?,?)', (day, '第 1 轮', initial))
+
+    def _active(self, conn, table, day, occurred):
+        return conn.execute(f'SELECT * FROM {table} WHERE day=? AND started<=? ORDER BY started DESC,id DESC LIMIT 1',
+                            (day, occurred)).fetchone()
+
+    def _insert(self, conn, day, occurred, **fields):
+        self._setup(conn, day)
+        phase = self._active(conn, 'phases', day, occurred)
+        # Reserve the original foreign key so existing databases can be used as-is.
+        legacy_round = conn.execute('SELECT id FROM rounds WHERE day=? ORDER BY id LIMIT 1', (day,)).fetchone()
+        seq, = conn.execute('SELECT COALESCE(MAX(seq), 0)+1 FROM records WHERE day=?', (day,)).fetchone()
+        values = {'day': day, 'occurred': occurred, 'seq': seq, 'phase_id': phase['id'], 'round_id': legacy_round['id'],
+                  'pick_method': phase['pick_method'], 'place_method': phase['place_method'], **fields}
+        cols = ','.join(values)
+        return conn.execute(f'INSERT INTO records ({cols}) VALUES ({",".join("?" for _ in values)})',
+                            tuple(values.values())).lastrowid
+
+    def add_phase(self, day, payload):
+        day = day_string(day)
+        start = timestamp(payload.get('started') or now())
+        if start[:10] != day:
+            raise ValueError('阶段生效时间须属于所选日期')
+        name = str(payload.get('name', '')).strip()[:80]
+        if not name:
+            raise ValueError('请填写名称')
+        with self.connect(write=True) as conn:
+            self._setup(conn, day)
+            pick = str(payload.get('pick_method', '')).strip()[:80]
+            place = str(payload.get('place_method', '')).strip()[:80]
+            if not pick or not place:
+                raise ValueError('请填写本阶段的拆垛和码垛方式')
+            conn.execute('INSERT INTO phases(day,name,pick_method,place_method,conditions,started) VALUES (?,?,?,?,?,?)',
+                         (day, name, pick, place, str(payload.get('conditions', ''))[:2000], start))
+
+    def setup(self, day):
+        with self.connect(write=True) as conn:
+            self._setup(conn, day)
+            return {'phases': [dict(x) for x in conn.execute('SELECT * FROM phases WHERE day=? ORDER BY started,id', (day,))]}
+
+    def ingest(self, day, sources):
+        added = updated = 0
+        with self.connect(write=True) as conn:
+            for fields in sources:
+                existing = conn.execute('SELECT id,edited,source_ready FROM records WHERE day=? AND source=?',
+                                        (day, fields['source'])).fetchone()
+                if existing and existing['source_ready'] and not fields['source_ready']:
+                    continue
+                if existing:
+                    partial = {k: v for k, v in fields.items() if k not in {'source', 'task_number', 'pick_slot', 'place_slot'}}
+                    if not existing['edited']:
+                        partial.update({k: fields[k] for k in ('task_number', 'pick_slot', 'place_slot')})
+                        if fields['source_time'].startswith(day + 'T'):
+                            partial['occurred'] = fields['source_time']
+                    self._update(conn, existing['id'], partial)
+                    updated += 1
+                else:
+                    occurred = fields['source_time'] or day + 'T00:00:00'
+                    if occurred[:10] != day:
+                        occurred = day + 'T' + occurred.split('T')[-1]
+                    self._insert(conn, day, occurred, **fields)
+                    added += 1
+        return {'added': added, 'refreshed': updated}
+
+    @staticmethod
+    def _update(conn, rid, fields):
+        conn.execute(f'UPDATE records SET {",".join(k+"=?" for k in fields)} WHERE id=?', (*fields.values(), rid))
+
+    def save(self, payload, rid=None):
+        day = day_string(payload['day'])
+        occurred = timestamp(payload['occurred'])
+        if occurred[:10] != day:
+            raise ValueError('测试时间须属于所选日期')
+        fields = {key: str(payload.get(key, '')).strip() for key in (
+            'task_number', 'pick_slot', 'place_slot', 'pallet', 'actual_slot', 'occupancy', 'pick_method', 'place_method',
+            'color', 'lower_color', 'outcome', 'quality', 'issue', 'direction', 'description', 'notes', 'incident')}
+        for k in ('pick_slot', 'place_slot', 'actual_slot'):
+            if fields[k] and not SLOT.fullmatch(fields[k]):
+                raise ValueError('格位使用行-列-层，例如 1-2-3')
+        if fields['outcome'] not in OUTCOMES or fields['quality'] not in QUALITY:
+            raise ValueError('请选择现场结果和到位判定')
+        if fields['color'] not in COLORS or fields['lower_color'] not in ('', *COLORS):
+            raise ValueError('无效箱色')
+        if fields['occupancy'] not in ('', '已就位', '空', '未知'):
+            raise ValueError('无效的箱位占用状态')
+        if fields['outcome'] == '放置成功' and fields['quality'] != '到位':
+            raise ValueError('放置成功对应现场判定到位')
+        if fields['outcome'] == '放置失败' and fields['quality'] not in ('未到位', '未放置'):
+            raise ValueError('放置失败请选择未到位或未放置')
+        if fields['issue'] in ('放偏', '放错格') and fields['outcome'] != '待确认' and fields['quality'] != '未到位':
+            raise ValueError('放偏或放错格对应现场未到位')
+        if fields['quality'] == '到位' and fields['actual_slot'] and fields['actual_slot'] != fields['place_slot']:
+            raise ValueError('到位记录的实际格位须等于目标格位')
+        if fields['occupancy'] == '已就位' and fields['quality'] != '到位' and not fields['actual_slot']:
+            raise ValueError('只有明确实际箱位后才能确认占用')
+        if fields['outcome'] not in ('待确认', '异常') and not all(fields[k] for k in ('pick_slot', 'place_slot')):
+            raise ValueError('请填写取箱、放箱位置')
+        fields = {k: v[:4000] if k in ('description', 'notes') else v[:100] for k, v in fields.items()}
+        fields.update(occurred=occurred, edited=1)
+        with self.connect(write=True) as conn:
+            self._setup(conn, day)
+            if payload.get('phase_id'):
+                phase = conn.execute('SELECT id FROM phases WHERE day=? AND id=?', (day, int(payload['phase_id']))).fetchone()
+                if not phase:
+                    raise ValueError('无效的阶段')
+                fields['phase_id'] = phase['id']
+            if rid is None:
+                # The occurrence time is passed separately so offline records get the correct defaults.
+                fields.pop('occurred')
+                return self._insert(conn, day, occurred, **fields)
+            if not conn.execute('SELECT 1 FROM records WHERE id=? AND day=?', (rid, day)).fetchone():
+                raise ValueError('本日期没有这条记录')
+            self._update(conn, rid, fields)
+            return rid
+
+    def rows(self, day):
+        day = day_string(day)
+        with self.connect() as conn:
+            rows = [dict(x) for x in conn.execute('''SELECT r.*, p.name phase, p.conditions
+                    FROM records r JOIN phases p ON p.id=r.phase_id
+                    WHERE r.day=? ORDER BY r.occurred,r.seq''', (day,))]
+            images = defaultdict(list)
+            for item in conn.execute('SELECT e.* FROM evidence e JOIN records r ON r.id=e.record_id WHERE r.day=? ORDER BY e.id', (day,)):
+                images[item['record_id']].append(dict(item))
+        for row in rows:
+            row['evidence'] = images[row['id']]
+            row['effective_pallet'] = row['pallet'] or '/'.join(filter(None, (row['robot_pallet'], row['robot_station'])))
+            if row['lower_color']:
+                row['lower_report'] = row['lower_color']
+            elif SLOT.fullmatch(row['place_slot']) and row['place_slot'].endswith('-1'):
+                row['lower_report'] = '不适用'
+            else:
+                row['lower_report'] = '未记录'
+            del row['round_id']
+        return rows
+
+    def link(self, day, manual_id, auto_id):
+        with self.connect(write=True) as conn:
+            manual = conn.execute('SELECT * FROM records WHERE day=? AND id=?', (day, manual_id)).fetchone()
+            auto = conn.execute('SELECT * FROM records WHERE day=? AND id=?', (day, auto_id)).fetchone()
+            if not manual or manual['source'] or not auto or not auto['source']:
+                raise ValueError('请关联手工记录与一条机器人记录')
+            if auto['edited'] or auto['outcome'] != '待确认':
+                raise ValueError('该机器人记录已有人工填写，请先核对两条记录')
+            if (manual['pick_slot'], manual['place_slot']) != (auto['pick_slot'], auto['place_slot']):
+                raise ValueError('两条记录的取放位置不一致')
+            keys = ('source','source_time','task_id','job_id','robot_pallet','robot_station','pick_status','place_status',
+                    'robot_pick_code','robot_place_code','robot_message','source_warning','source_ready')
+            updates = {key: auto[key] for key in keys}
+            if not manual['task_number']:
+                updates['task_number'] = auto['task_number']
+            conn.execute('UPDATE evidence SET record_id=? WHERE record_id=?', (manual_id, auto_id))
+            conn.execute('DELETE FROM records WHERE id=?', (auto_id,))
+            self._update(conn, manual_id, updates)
+
+    def image(self, evidence_id):
+        with self.connect() as conn:
+            item = conn.execute('SELECT * FROM evidence WHERE id=?', (evidence_id,)).fetchone()
+            return dict(item) if item else None
+
+
+def candidates(rows, row):
+    same = [other for other in rows if other['source'] and not other['edited'] and
+            (row['pick_slot'], row['place_slot']) == (other['pick_slot'], other['place_slot']) and
+            row['pick_slot'] and row['place_slot']]
+    target = datetime.fromisoformat(row['occurred'])
+    return sorted(same, key=lambda r: abs((datetime.fromisoformat(r['occurred'])-target).total_seconds()))[:8]
+
+
+FILTERS = ('task_number', 'color', 'phase_id', 'issue', 'pick_method', 'place_method', 'mode')
+MODES = ('放置错误', '待确认', '机器人放置失败', '执行异常')
+
+
+def is_error(row):
+    return row['outcome'] != '待确认' and row['quality'] == '未到位'
+
+
+def execution_anomaly(row):
+    return row['outcome'] == '异常' or '失败' in (row['pick_status'], row['place_status'])
+
+
+def filtered(rows, query):
+    for key in FILTERS[:-1]:
+        if query.get(key):
+            wanted = '' if query[key] == '__empty__' else str(query[key])
+            rows = [r for r in rows if str(r[key]) == wanted]
+    predicate = {'放置错误': is_error, '待确认': lambda r: r['outcome'] == '待确认',
+                 '机器人放置失败': lambda r: r['place_status'] == '失败', '执行异常': execution_anomaly}.get(query.get('mode'))
+    return [r for r in rows if predicate(r)] if predicate else rows
+
+
+def metrics(rows):
+    confirmed = [r for r in rows if r['outcome'] != '待确认']
+    ok = sum(r['quality'] == '到位' for r in confirmed)
+    bad = sum(r['quality'] == '未到位' for r in confirmed)
+    return {'总记录': len(rows), '待确认': len(rows)-len(confirmed), '抓取成功': sum(r['pick_status']=='成功' for r in rows),
+            '抓取失败': sum(r['pick_status']=='失败' for r in rows), '已放置': ok+bad,
+            '到位': ok, '未到位': bad, '未放置': sum(r['quality']=='未放置' for r in confirmed),
+            '执行异常': sum(execution_anomaly(r) for r in rows), '放置错误': sum(is_error(r) for r in rows),
+            '合并问题数': len({r['incident'] or f"记录 {r['id']}" for r in rows if is_error(r)}),
+            '到位率': f'{ok}/{ok+bad} · {ok/(ok+bad):.2%}' if ok+bad else '0/0 · —'}
+
+
+GROUPS = {'任务': ('task_number',), '阶段': ('phase',), '拆垛方式': ('pick_method',), '码垛方式': ('place_method',),
+          '当前箱色': ('color',),
+          '问题类别': ('issue',)}
+
+
+def summaries(rows):
+    data = []
+    for label, keys in GROUPS.items():
+        grouped = defaultdict(list)
+        for r in rows:
+            group = tuple(str(r[k]) for k in keys)
+            grouped[group].append(r)
+        for group, subset in sorted(grouped.items()):
+            data.append({'dimension': label, 'group': ' / '.join(v or '未填写' for v in group), 'values': {k: v or '__empty__' for k, v in zip(keys, group)}, **metrics(subset)})
+    return data
+
+
+def csv_data(headers, rows):
+    def safe(value):
+        if isinstance(value, str) and value.lstrip().startswith(('=', '+', '-', '@')):
+            return "'" + value
+        return value
+    stream = io.StringIO(newline='')
+    writer = csv.writer(stream)
+    writer.writerow(headers)
+    writer.writerows([safe(v) for v in row] for row in rows)
+    return stream.getvalue().encode('utf-8-sig')

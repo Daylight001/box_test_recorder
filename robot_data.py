@@ -1,0 +1,754 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import ntpath
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import stat
+import tempfile
+import zipfile
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from threading import Lock
+from time import monotonic
+from uuid import uuid4
+
+import paramiko
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+from model import CAPTURE, ROBOT_HOST, ROBOT_ROOT, ROBOT_USER, csv_data, day_string, now, source_record
+
+
+@dataclass(frozen=True)
+class Entry:
+    name: str
+    mode: int
+    size: int
+    mtime: int
+
+    @property
+    def signature(self):
+        return self.size, self.mtime
+
+
+def remote_attr(name, attrs):
+    return Entry(name, attrs.st_mode or 0, attrs.st_size or 0, attrs.st_mtime or 0)
+
+
+def local_attr(path):
+    result = path.lstat()
+    return Entry(path.name, result.st_mode, result.st_size, result.st_mtime_ns)
+
+
+def reserved_windows_name(name):
+    return ntpath.isreserved(name) if hasattr(ntpath, 'isreserved') else PureWindowsPath(name).is_reserved()
+
+
+def component(name):
+    if (not name or name in ('.', '..') or name[-1] in ' .' or
+        re.search(r'[<>:"/\\|?*\x00-\x1f]', name) or reserved_windows_name(name)):
+        raise ValueError(f'Windows 不支持的路径名称 {name!r}')
+    return name
+
+
+class SftpSource:
+    def __init__(self, client):
+        self.client = client
+
+    def list(self, parts):
+        return [remote_attr(x.filename, x) for x in self.client.listdir_attr(self.path(parts))]
+
+    def attr(self, parts):
+        return remote_attr(parts[-1], self.client.lstat(self.path(parts)))
+
+    def open(self, parts):
+        return self.client.open(self.path(parts), 'rb', bufsize=262144)
+
+    @staticmethod
+    def path(parts):
+        return str(PurePosixPath(ROBOT_ROOT, *(component(p) for p in parts)))
+
+
+def disk_path(path):
+    path = Path(path)
+    if os.name != 'nt' or str(path).startswith('\\\\?\\'):
+        return path
+    absolute = ntpath.abspath(str(path))
+    if absolute.startswith('\\\\'):
+        return Path('\\\\?\\UNC\\' + absolute[2:])
+    return Path('\\\\?\\' + absolute)
+
+
+def display_path(path):
+    value = str(path)
+    if value.startswith('\\\\?\\UNC\\'):
+        return '\\\\' + value[8:]
+    return value[4:] if value.startswith('\\\\?\\') else value
+
+
+class LocalSource:
+    """A replay adapter for previously copied execution records."""
+    def __init__(self, root):
+        self.root = disk_path(disk_path(root).resolve(strict=True))
+
+    def path(self, parts):
+        path = self.root.joinpath(*(component(p) for p in parts))
+        if not disk_path(path.resolve()).is_relative_to(self.root):
+            raise ValueError('回放路径超出原始数据目录')
+        return path
+
+    def list(self, parts):
+        return [local_attr(p) for p in self.path(parts).iterdir()]
+
+    def attr(self, parts):
+        return local_attr(self.path(parts))
+
+    def open(self, parts):
+        return self.path(parts).open('rb')
+
+
+@contextmanager
+def ssh_client(password):
+    with paramiko.SSHClient() as client:
+        known = Path.home() / '.ssh' / 'known_hosts'
+        if not known.is_file():
+            raise ValueError('本机没有 SSH known_hosts，请按公司流程核对并登记机器人主机密钥')
+        client.load_system_host_keys(str(known))
+        client.set_missing_host_key_policy(paramiko.RejectPolicy())
+        client.connect(ROBOT_HOST, username=ROBOT_USER, password=password or None, look_for_keys=not password,
+                       allow_agent=not password, timeout=8, auth_timeout=8, banner_timeout=8, channel_timeout=12)
+        yield client
+
+
+@contextmanager
+def robot(password):
+    with ssh_client(password) as client, client.open_sftp() as sftp:
+        sftp.get_channel().settimeout(18)
+        yield SftpSource(sftp)
+
+
+REMOTE_SNAPSHOT = r"""
+import datetime, json, os, re, stat, sys
+root = sys.argv[1]
+pattern = re.compile(r'\d{2}-\d{2}-\d{2}-\d{6}_\d+-\d+-\d+_to_\d+-\d+-\d+')
+cache = {}
+previous_date = None
+
+def slim(doc):
+    task = doc.get('task') or {}
+    data = {'started_at': doc.get('started_at'), 'task': {key:task.get(key) for key in ('task_id','job_id')}}
+    for name in ('pick', 'place'):
+        slot = task.get(name+'_slot') or {}
+        data['task'][name+'_slot'] = {key:slot[key] for key in ('row','col','column','layer','pallet','station') if key in slot}
+        op = doc.get(name) or {}
+        result = op.get('result') or {}
+        data[name] = {'status': op.get('status'), 'started_at': op.get('started_at'),
+                      'result': {key: result.get(key) for key in ('code','message')}}
+    return data
+
+for line in sys.stdin:
+    try:
+        day = line.strip()
+        if datetime.date.fromisoformat(day).isoformat() != day:
+            raise ValueError('invalid date')
+        if day != previous_date:
+            cache.clear()
+            previous_date = day
+        base = os.path.join(root,day)
+        rows = {}
+        if os.path.isdir(base) and not os.path.islink(base):
+            with os.scandir(base) as entries:
+                for entry in entries:
+                    if not pattern.fullmatch(entry.name) or not entry.is_dir(follow_symlinks=False):
+                        continue
+                    path = os.path.join(entry.path,'task.json')
+                    try:
+                        metadata = os.lstat(path)
+                        stamp = (metadata.st_mtime_ns,metadata.st_ino,metadata.st_size)
+                        cached = cache.get(entry.name)
+                        if cached and cached[0] == stamp:
+                            rows[entry.name] = cached[1]
+                            continue
+                        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > 8000000:
+                            raise ValueError('invalid record')
+                        with open(path,'rb') as record:
+                            doc = json.load(record)
+                        if not isinstance(doc,dict) or not doc:
+                            raise ValueError('empty record')
+                        rows[entry.name] = slim(doc)
+                        cache[entry.name] = (stamp,rows[entry.name])
+                    except (OSError,ValueError,AttributeError,KeyError,TypeError):
+                        rows[entry.name] = None
+            cache = {key:value for key,value in cache.items() if key in rows}
+        reply = {'rows':rows}
+    except (OSError,ValueError) as err:
+        reply = {'error':str(err)}
+    print(json.dumps(reply,ensure_ascii=True),flush=True)
+"""
+
+
+class RobotSnapshot:
+    def __init__(self, channel):
+        self.channel = channel
+        self.output = channel.makefile('rb')
+
+    def snapshot(self, day):
+        self.channel.sendall((day_string(day)+'\n').encode('ascii'))
+        line = self.output.readline(8_000_001)
+        if not line:
+            raise OSError('机器人状态读取进程已退出')
+        if not line.endswith(b'\n') or len(line)>8_000_000:
+            raise ValueError('机器人状态响应超出限制')
+        response = json.loads(line)
+        if 'error' in response:
+            raise OSError(response['error'])
+        return response['rows']
+
+
+@contextmanager
+def robot_snapshot(password):
+    with ssh_client(password) as client:
+        with client.get_transport().open_session(timeout=5) as channel:
+            channel.settimeout(5)
+            channel.set_combine_stderr(True)
+            channel.exec_command(shlex.join(['python3','-u','-c',REMOTE_SNAPSHOT,ROBOT_ROOT]))
+            reader = RobotSnapshot(channel)
+            try:
+                yield reader
+            finally:
+                reader.output.close()
+
+
+def read_limited(source, parts, limit):
+    attr = source.attr(parts)
+    if not stat.S_ISREG(attr.mode) or attr.size > limit:
+        raise ValueError('文件类型或大小不适合预览')
+    with source.open(parts) as handle:
+        data = handle.read(limit + 1)
+    if len(data) != attr.size or len(data) > limit:
+        raise ValueError('文件仍在变化，稍后重读')
+    return data
+
+
+def scan(source, day, progress=lambda **_: None):
+    day_string(day)
+    tasks = sorted((e.name for e in source.list((day,)) if stat.S_ISDIR(e.mode) and CAPTURE.fullmatch(e.name)))
+    records = []
+    progress(total=len(tasks), stage='读取 task.json')
+    for index, name in enumerate(tasks, 1):
+        try:
+            doc = json.loads(read_limited(source, (day, name, 'task.json'), 8_000_000))
+            records.append(source_record(day, name, doc, unreadable=not doc))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            records.append(source_record(day, name, {}, unreadable=True))
+        progress(done=index)
+    return records
+
+
+class RecordSync:
+    """Serialize lightweight syncs independently of photo and archive jobs."""
+    def __init__(self, store, open_source):
+        self.store = store
+        self.open_source = open_source
+        self.lock = Lock()
+        self.connection = ExitStack()
+        self.source = None
+        self.day = None
+        self.cache = {}
+        self.last_check = 0.0
+        self.last_response = None
+        self.probe = 0
+        self.revision = 0
+
+    def reset(self):
+        with self.lock:
+            self.close_source()
+            self.last_response = None
+
+    def close_source(self):
+        self.source = None
+        self.connection.close()
+
+    def refresh(self, day, manual=False):
+        with self.lock:
+            if self.day != day:
+                self.day = day
+                self.cache.clear()
+                self.last_response = None
+                self.probe = 0
+            if self.last_response and not manual and monotonic() - self.last_check < .75:
+                return self.last_response
+            if self.last_response and not self.last_response['ok'] and not manual and monotonic() - self.last_check < 6:
+                return self.last_response
+            started = monotonic()
+            try:
+                if self.source is None:
+                    self.source = self.connection.enter_context(self.open_source())
+                response = self.poll(day)
+            except (OSError, ValueError, EOFError, paramiko.SSHException) as error:
+                self.close_source()
+                response = {'ok': False, 'message': f'{type(error).__name__} · {error}'}
+            except Exception:
+                self.close_source()
+                raise
+            self.last_check = started if response['ok'] else monotonic()
+            self.last_response = response
+            return response
+
+    def poll(self, day):
+        if isinstance(self.source, RobotSnapshot):
+            return self.poll_snapshot(day)
+        return self.poll_files(day)
+
+    def poll_snapshot(self, day):
+        documents = self.source.snapshot(day)
+        sources = {}
+        for name, document in sorted(documents.items()):
+            prior = self.cache.get(name)
+            if document is None and prior and prior[2]['source_ready']:
+                sources[name] = prior
+                continue
+            fields = source_record(day,name,document or {},unreadable=document is None)
+            sources[name] = (0,None,fields)
+        updates = [value[2] for key,value in sources.items() if self.cache.get(key) != value]
+        result = self.store.ingest(day,updates) if updates else {'added':0,'refreshed':0}
+        self.cache = sources
+        return self.status(sources,result,bool(updates))
+
+    def status(self, names, result, changed):
+        if changed:
+            self.revision += 1
+        latest = self.cache[max(names)][2]['source_time'] if names else ''
+        return {'ok':True, 'checked_at':now(), 'latest':latest, 'found':len(names), 'revision':self.revision, **result}
+
+    def poll_files(self, day):
+        try:
+            listed = self.source.list((day,))
+        except FileNotFoundError:
+            listed = []
+        entries = sorted((e for e in listed if stat.S_ISDIR(e.mode) and CAPTURE.fullmatch(e.name)), key=lambda e: e.name)
+        names = {e.name for e in entries}
+        self.cache = {key: value for key, value in self.cache.items() if key in names}
+        hot = {e.name for e in entries[-3:]}
+        older = entries[:-3]
+        # Revisit at most two older folders per poll to catch late writes without a full scan.
+        revisit = {older[(self.probe+j) % len(older)].name for j in range(min(2, len(older)))}
+        self.probe += 2
+        updates = {}
+        for entry in entries:
+            previous = self.cache.get(entry.name)
+            if previous and entry.mtime == previous[0] and entry.name not in hot and entry.name not in revisit:
+                continue
+            parts = (day, entry.name, 'task.json')
+            fields = None
+            signature = None
+            try:
+                stamp = self.source.attr(parts)
+                signature = stamp.signature
+                if previous and previous[1] == signature and entry.name not in hot and entry.mtime == previous[0]:
+                    continue
+                if not stat.S_ISREG(stamp.mode) or stamp.size > 8_000_000:
+                    raise ValueError('无效的 task.json 文件')
+                with self.source.open(parts) as handle:
+                    raw = handle.read(stamp.size + 1)
+                if len(raw) != stamp.size:
+                    raise ValueError('task.json 正在更新')
+                doc = json.loads(raw)
+                if not isinstance(doc, dict) or not doc:
+                    raise ValueError('task.json 尚未准备好')
+                fields = source_record(day, entry.name, doc)
+            except (FileNotFoundError, PermissionError, ValueError, KeyError, TypeError, AttributeError):
+                signature = None
+                if previous and previous[2]['source_ready']:
+                    continue
+                fields = source_record(day, entry.name, {}, unreadable=True)
+            if not previous or previous[2] != fields:
+                updates[entry.name] = (entry.mtime, signature, fields)
+            else:
+                self.cache[entry.name] = (entry.mtime, signature, fields)
+        result = self.store.ingest(day, [value[2] for value in updates.values()]) if updates else {'added':0,'refreshed':0}
+        self.cache.update(updates)
+        return self.status(names,result,bool(updates))
+
+
+class Jobs:
+    def __init__(self):
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='robot')
+        self.lock = Lock()
+        self.states = {}
+        self.operations = {}
+
+    def submit(self, name, operation, params=None):
+        with self.lock:
+            if any(s['state'] in ('queued', 'running') for s in self.states.values()):
+                raise ValueError('已有任务运行，请等待完成后再开始')
+            if len(self.states) >= 25:
+                oldest = next(iter(self.states))
+                del self.states[oldest]
+                del self.operations[oldest]
+            jid = uuid4().hex
+            self.operations[jid] = operation
+            self.states[jid] = {'id': jid, 'name': name, 'state': 'queued', 'stage': '', 'total': 0, 'done': 0,
+                                'bytes': 0, 'error_count': 0, 'params': params or {}}
+
+        def progress(**values):
+            with self.lock:
+                self.states[jid].update(values)
+
+        def run():
+            progress(state='running')
+            try:
+                payload = operation(progress) or {}
+                progress(state='partial' if payload.get('error_count') else 'done', **payload)
+            except Exception as error:
+                progress(state='failed', message=f'{type(error).__name__} · {error}')
+
+        self.executor.submit(run)
+        return self.get(jid)
+
+    def retry_download(self, jid):
+        with self.lock:
+            prior = self.states.get(jid)
+            if not prior or prior['name'] != '下载原始数据' or prior['state'] not in ('failed', 'partial'):
+                raise ValueError('没有可重试的下载任务')
+            operation = self.operations[jid]
+        return self.submit(prior['name'], operation, prior['params'])
+
+    def get(self, jid):
+        with self.lock:
+            state = self.states.get(jid)
+            return dict(state) if state else None
+
+
+def save_image(store, record_id, content, label, kind, remote_key=None):
+    if not content or len(content) > 15_000_000:
+        raise ValueError('每张图片大小须在 15 MB 以内')
+    try:
+        with Image.open(io.BytesIO(content)) as source:
+            extensions = {'JPEG': 'jpg', 'PNG': 'png', 'WEBP': 'webp'}
+            extension = extensions.get(source.format)
+            if not extension or source.width * source.height > 24_000_000:
+                raise ValueError('请使用尺寸合理的 JPG、PNG 或 WebP 图片')
+            source.verify()
+    except (OSError, UnidentifiedImageError, Image.DecompressionBombError) as error:
+        raise ValueError('图片损坏或格式不支持') from error
+    if kind == '现场' and remote_key is None:
+        fingerprint = hashlib.sha256(label.encode('utf-8') + b'\0' + content).hexdigest()
+        remote_key = '现场:' + fingerprint
+    with store.connect(write=True) as conn:
+        if not conn.execute('SELECT 1 FROM records WHERE id=?', (record_id,)).fetchone():
+            raise ValueError('请先保存测试记录')
+        if remote_key:
+            existing = conn.execute('SELECT id FROM evidence WHERE record_id=? AND remote_key=?',
+                                    (record_id, remote_key)).fetchone()
+            if existing:
+                return existing['id']
+        filename = f'{uuid4().hex}.{extension}'
+        path = store.images / filename
+        path.write_bytes(content)
+        try:
+            return conn.execute('INSERT INTO evidence(record_id,label,file,kind,remote_key) VALUES (?,?,?,?,?)',
+                                (record_id, label[:150], filename, kind, remote_key)).lastrowid
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+
+
+def photo_candidates(node):
+    if isinstance(node, list):
+        for value in node:
+            yield from photo_candidates(value)
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            if key == 'raw_inputs' and isinstance(value, list):
+                for frame in value:
+                    if isinstance(frame, dict) and frame.get('camera') == 'head' and frame.get('directory'):
+                        yield frame['directory']
+            else:
+                yield from photo_candidates(value)
+
+
+def fetch_photos(source, store, row):
+    base = (row['day'], row['source'])
+    doc = json.loads(read_limited(source, (*base, 'task.json'), 8_000_000))
+    count = 0
+    for stage, label in (('pick', '抓取照片'), ('place', '放置感知照片')):
+        folders = []
+        for raw_path in photo_candidates(doc.get(stage, {})):
+            path = PurePosixPath(raw_path)
+            if path.is_absolute():
+                try:
+                    path = path.relative_to(PurePosixPath(ROBOT_ROOT, *base))
+                except ValueError:
+                    continue
+            if path.parts[:2] == ('raw', stage) and all(x not in ('..', '.') for x in path.parts):
+                folders.append(path)
+        stage_count = 0
+        for candidate in sorted(set(folders)):
+            parts = (*base, *candidate.parts, 'color.jpg')
+            try:
+                data = read_limited(source, parts, 10_000_000)
+                save_image(store, row['id'], data, label, stage, candidate.as_posix())
+                count += 1
+                stage_count += 1
+            except (OSError, ValueError):
+                continue
+            if stage_count >= 2:
+                break
+    return count
+
+
+def yellow_hint(store, row):
+    for kind in ('place', 'pick'):
+        frames = [x for x in row['evidence'] if x['kind'] == kind][:2]
+        if len(frames) < 2:
+            continue
+        yellow = []
+        for frame in frames:
+            try:
+                with Image.open(store.images / frame['file']) as image:
+                    image = ImageOps.exif_transpose(image).convert('RGB')
+                    w, h = image.size
+                    sample = image.crop((int(w*.35), int(h*.30), int(w*.65), int(h*.70))).resize((64, 64)).convert('HSV')
+                    pixels = sample.get_flattened_data() if hasattr(sample, 'get_flattened_data') else sample.getdata()
+                    yellow.append(sum(24 <= hue <= 49 and saturation >= 51 and value >= 39
+                                      for hue, saturation, value in pixels) / 4096)
+            except (OSError, ValueError):
+                break
+        if len(yellow) == 2 and min(yellow) >= .85:
+            return '两张同阶段照片中心均有明显黄色，请确认当前搬运箱体'
+    return ''
+
+
+def atomic_write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        temp = Path(out.name)
+        try:
+            out.write(data)
+        except Exception:
+            out.close()
+            temp.unlink(missing_ok=True)
+            raise
+    try:
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def inside(root, pieces):
+    root = disk_path(root)
+    path = root.joinpath(*(component(p) for p in pieces))
+    if not disk_path(path.resolve()).is_relative_to(root) or any(p.is_symlink() or getattr(p, 'is_junction', lambda: False)()
+                                                      for p in (path, *path.parents) if p != root and p.is_relative_to(root)):
+        raise ValueError('目标路径含链接或超出下载目录')
+    return path
+
+
+def inventory(source, parent, files, problems, directories):
+    try:
+        entries = source.list(parent)
+        directories.append(parent)
+    except OSError as error:
+        problems.append((parent, 0, '无法读取', str(error)))
+        return
+    used_names = Counter(x.name.casefold() for x in entries)
+    for entry in sorted(entries, key=lambda x: x.name):
+        parts = (*parent, entry.name)
+        try:
+            component(entry.name)
+            if used_names[entry.name.casefold()] > 1:
+                raise ValueError('同目录中存在 Windows 下重名的文件')
+        except ValueError as error:
+            problems.append((parts, entry.size, '路径不支持', str(error)))
+            continue
+        if stat.S_ISDIR(entry.mode):
+            inventory(source, parts, files, problems, directories)
+        elif stat.S_ISREG(entry.mode):
+            files.append((parts, entry))
+        else:
+            problems.append((parts, entry.size, '已跳过', '符号链接或非常规文件'))
+
+
+def transfer(source, parts, entry, target, work, journal):
+    key = '/'.join(parts)
+    tmp = inside(work, (hashlib.sha256(key.encode()).hexdigest() + '.part',))
+    previous = journal.execute('SELECT size,mtime,done,local_time FROM files WHERE key=?', (key,)).fetchone()
+    actual = source.attr(parts)
+    if not stat.S_ISREG(actual.mode) or actual.signature != entry.signature:
+        return '暂未复制', '文件正在写入或已变化', 0
+    if previous and previous[:3] == (*entry.signature, 1) and target.is_file():
+        snapshot = target.stat()
+        if snapshot.st_size == entry.size and snapshot.st_mtime_ns == previous[3]:
+            return '已校验，跳过', '', 0
+    if not previous or previous[:3] != (*entry.signature, 0) or (tmp.exists() and tmp.stat().st_size > entry.size):
+        tmp.unlink(missing_ok=True)
+    journal.execute('INSERT OR REPLACE INTO files VALUES (?,?,?,?,NULL)', (key, *entry.signature, 0))
+    journal.commit()
+    offset = tmp.stat().st_size if tmp.is_file() else 0
+    target.parent.mkdir(parents=True, exist_ok=True)
+    downloaded = 0
+    with source.open(parts) as read, tmp.open('ab') as out:
+        read.seek(offset)
+        if entry.size - offset > 512 * 1024 and isinstance(source, SftpSource):
+            read.prefetch(file_size=entry.size, max_concurrent_requests=16)
+        while offset + downloaded < entry.size:
+            data = read.read(min(512 * 1024, entry.size - offset - downloaded))
+            if not data:
+                break
+            out.write(data)
+            downloaded += len(data)
+    if source.attr(parts).signature != entry.signature:
+        tmp.unlink(missing_ok=True)
+        return '暂未复制', '文件传输期间发生变化', downloaded
+    if tmp.stat().st_size != entry.size:
+        return '未传完', '可重试补传', downloaded
+    tmp.replace(target)
+    journal.execute('UPDATE files SET done=1,local_time=? WHERE key=?', (target.stat().st_mtime_ns, key))
+    journal.commit()
+    return '已下载', '', downloaded
+
+
+def archive_name(day, rows, query):
+    if rows is None:
+        return f'execution_records_{day}_全部'
+    identity = json.dumps({'filters': query, 'selection': sorted((r['id'], r['source'] or '') for r in rows)},
+                          ensure_ascii=False, sort_keys=True)
+    return f'execution_records_{day}_筛选_{hashlib.sha256(identity.encode()).hexdigest()[:12]}'
+
+
+def download(source, store, day, target_parent, rows, all_rows, query, progress):
+    day_string(day)
+    parent = Path(target_parent).expanduser()
+    if not parent.is_absolute():
+        raise ValueError('请填写绝对保存路径')
+    parent = disk_path(parent)
+    if isinstance(source, LocalSource) and disk_path(parent.resolve()).is_relative_to(source.root / day):
+        raise ValueError('保存目录不能位于正在回放的日期目录内')
+    parent.mkdir(parents=True, exist_ok=True)
+    root = inside(parent.resolve(), (archive_name(day, rows, query),))
+    root.mkdir(exist_ok=True)
+    work = inside(root, ('.下载状态',))
+    work.mkdir(exist_ok=True)
+    journal_path = inside(work, ('transfers.sqlite3',))
+    files, directories, problems = [], [], []
+    progress(stage='计算文件数和大小', path=display_path(root))
+    if rows is None:
+        if not stat.S_ISDIR(source.attr((day,)).mode):
+            raise ValueError('所选远端日期不是普通目录')
+        inventory(source, (day,), files, problems, directories)
+        selected = all_rows
+    else:
+        selected = rows
+        for folder in sorted({row['source'] for row in rows if row['source']}):
+            try:
+                component(folder)
+                if not stat.S_ISDIR(source.attr((day, folder)).mode):
+                    raise ValueError('原始记录不是普通目录')
+                inventory(source, (day, folder), files, problems, directories)
+            except (OSError, ValueError) as error:
+                problems.append(((day, folder), 0, '无法读取', str(error)))
+    for parts in directories:
+        try:
+            inside(root, parts).mkdir(parents=True, exist_ok=True)
+        except (OSError, ValueError) as error:
+            problems.append((parts, 0, '无法创建目录', str(error)))
+    total_bytes = sum(entry.size for _, entry in files)
+    progress(stage='下载原始文件', total=len(files), bytes=total_bytes, error_count=len(problems))
+    file_results = []
+    transferred = 0
+    errors = len(problems)
+    with closing(sqlite3.connect(journal_path)) as journal:
+        journal.execute('CREATE TABLE IF NOT EXISTS files(key TEXT PRIMARY KEY,size INT,mtime INT,done INT,local_time INT)')
+        interrupted = 0
+        for index, (parts, entry) in enumerate(files, 1):
+            try:
+                if interrupted >= 3:
+                    status, message = '等待补传', '连接已连续出错，重试后继续'
+                else:
+                    status, message, amount = transfer(source, parts, entry, inside(root, parts), work, journal)
+                    transferred += amount
+                    interrupted = 0
+            except (ConnectionError, TimeoutError, paramiko.SSHException, EOFError) as error:
+                interrupted += 1
+                status, message = '下载失败', str(error)
+            except (OSError, ValueError) as error:
+                status, message = '下载失败', str(error)
+            errors += int(status not in ('已下载', '已校验，跳过'))
+            file_results.append((parts, entry.size, status, message))
+            progress(done=index, downloaded=transferred, error_count=errors)
+    file_results.extend(problems)
+    known = defaultdict(list)
+    for parts, _, status, _ in file_results:
+        if len(parts) >= 2:
+            known[parts[1]].append(status)
+    for parts in directories:
+        if len(parts) == 2:
+            known.setdefault(parts[1], [])
+    linked = {row['source'] for row in selected if row['source']}
+    manifest = []
+    for row in selected:
+        source_name = row['source']
+        states = known.get(source_name)
+        status = '缺少机器人原始目录' if not source_name else '未找到原始目录'
+        if states is not None:
+            status = '有未完成项' if set(states) - {'已下载', '已校验，跳过'} else '已保存'
+        if not source_name or rows is not None:
+            for evidence in row['evidence']:
+                if evidence['kind'] == '现场':
+                    try:
+                        dest = inside(root, ('现场附件', f"{row['seq']:04}-{evidence['file']}"))
+                        dest.parent.mkdir(exist_ok=True)
+                        shutil.copyfile(store.images / evidence['file'], dest)
+                        manifest.append([row['seq'], row['task_number'], row['occurred'], row['outcome'], row['quality'],
+                                         source_name or '', '附现场照片', f'现场附件/{dest.name}'])
+                    except (OSError, ValueError) as error:
+                        file_results.append((('现场附件', evidence['file']), 0, '复制失败', str(error)))
+                        errors += 1
+        manifest.append([row['seq'], row['task_number'], row['occurred'], row['outcome'], row['quality'], source_name or '', status, ''])
+    if rows is None:
+        for unlinked in sorted(set(known) - linked):
+            status = '有未完成项' if set(known[unlinked]) - {'已下载', '已校验，跳过'} else '已保存'
+            manifest.append(['', '', '', '未关联现场记录', '', unlinked, status, ''])
+    atomic_write(root / '记录清单.csv', csv_data(('测试序号', '任务号', '时间', '现场结果', '到位判定', '源目录', '下载状态', '现场附件'), manifest))
+    atomic_write(root / '文件清单.csv', csv_data(('相对路径', '字节', '状态', '说明'),
+                 (('/'.join(parts), size, status, info) for parts, size, status, info in file_results)))
+    members = [('/'.join(parts)) for parts, _, status, _ in file_results if status in ('已下载', '已校验，跳过')]
+    members.extend(['记录清单.csv', '文件清单.csv'])
+    members.extend(m[-1] for m in manifest if m[-1])
+    atomic_write(work / 'members.json', json.dumps({'files': members, 'directories': ['/'.join(p) for p in directories]},
+                                                   ensure_ascii=False).encode())
+    waiting = sum(row['outcome'] == '待确认' for row in all_rows)
+    missing = sum(not row['source'] for row in selected) if rows is not None else 0
+    return {'stage': '下载清单已保存', 'path': display_path(root), 'done': len(files), 'error_count': errors,
+            'downloaded': transferred, 'reused': sum(r[2] == '已校验，跳过' for r in file_results),
+            'message': f'当天待确认 {waiting} 条 · 筛选结果中无源目录 {missing} 条 · 文件问题 {errors} 项'}
+
+
+def zip_download(path, progress):
+    root = disk_path(disk_path(path).resolve(strict=True))
+    members = json.loads((root / '.下载状态' / 'members.json').read_text(encoding='utf-8'))
+    archive = root.with_suffix('.zip')
+    with tempfile.NamedTemporaryFile(dir=archive.parent, suffix='.part', delete=False) as file:
+        temp = Path(file.name)
+    progress(stage='在本机打包 ZIP', total=len(members['files']))
+    try:
+        with zipfile.ZipFile(temp, 'w', zipfile.ZIP_DEFLATED, compresslevel=2) as z:
+            for dirname in members['directories']:
+                if inside(root, dirname.split('/')).is_dir():
+                    z.mkdir(dirname)
+            for index, filename in enumerate(members['files'], 1):
+                z.write(inside(root, filename.split('/')), filename)
+                progress(done=index)
+        temp.replace(archive)
+    finally:
+        temp.unlink(missing_ok=True)
+    return {'stage': '原始数据 ZIP 已保存', 'path': display_path(archive)}

@@ -1,0 +1,217 @@
+from __future__ import annotations
+
+import io
+import os
+import zipfile
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
+from PIL import Image, ImageOps
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont, TTFError
+from reportlab.platypus import Image as ReportImage, KeepTogether, LongTable, Paragraph, SimpleDocTemplate, Spacer, TableStyle
+
+from model import csv_data, execution_anomaly, is_error, metrics, summaries
+
+COLUMNS = {'seq':'序号', 'id':'记录 ID', 'occurred':'测试时间', 'task_number':'任务号', 'task_id':'机器人任务 ID',
+           'pick_slot':'取箱格位', 'place_slot':'放箱格位', 'actual_slot':'实际格位', 'effective_pallet':'放置托盘／站位',
+           'phase':'阶段', 'conditions':'阶段条件', 'pick_method':'拆垛方式', 'place_method':'码垛方式',
+           'color':'当前箱色', 'lower_report':'下层箱色', 'occupancy':'实际占用',
+           'outcome':'现场结果', 'quality':'到位判定', 'issue':'异常类型', 'direction':'偏移方向', 'incident':'归并问题号',
+           'pick_status':'机器抓取', 'place_status':'机器放置', 'robot_pick_code':'抓取错误码', 'robot_place_code':'放置错误码',
+           'robot_message':'机器说明', 'description':'异常说明', 'notes':'备注', 'source':'机器人执行目录',
+           'source_time':'机器人时间', 'source_warning':'来源提示', 'job_id':'机器人作业 ID', 'attachment_count':'图片数'}
+BASE_MIME = {'csv':'text/csv; charset=utf-8', 'xlsx':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+             'pdf':'application/pdf','zip':'application/zip'}
+
+
+COORDINATE_COLUMNS = {'pick_slot', 'place_slot', 'actual_slot'}
+
+
+def detail(rows, csv_format=False):
+    for row in rows:
+        values = []
+        for key in COLUMNS:
+            value = len(row['evidence']) if key == 'attachment_count' else row[key]
+            if csv_format and key in COORDINATE_COLUMNS and value:
+                # CSV has no column types. A nonbreaking hyphen prevents Excel date coercion.
+                value = value.replace('-', '\u2011')
+            values.append('' if value is None else value)
+        yield values
+
+
+def anomalies(rows):
+    return [row for row in rows if is_error(row) or execution_anomaly(row) or row['issue'] or row['outcome'] == '放置失败']
+
+
+def table_sheet(sheet, headers, data):
+    sheet.append(list(headers))
+    widths = [len(str(s)) * 2 + 3 for s in headers]
+    for row in data:
+        for index, value in enumerate(row, 1):
+            cell = sheet.cell(sheet.max_row+1 if index==1 else sheet.max_row, index, value)
+            if isinstance(value, str):
+                cell.data_type = 's'
+                cell.number_format = '@'
+                widths[index-1] = max(widths[index-1], min(44, len(value) * (2 if any(ord(c)>127 for c in value) else 1)+2))
+    for cell in sheet[1]:
+        cell.fill = PatternFill('solid', fgColor='203847')
+        cell.font = Font(color='FFFFFF', bold=True)
+        cell.alignment = Alignment(vertical='center')
+    sheet.row_dimensions[1].height = 24
+    sheet.freeze_panes = 'D2' if len(headers)>10 else 'A2'
+    sheet.auto_filter.ref = sheet.dimensions
+    for index, width in enumerate(widths, 1):
+        sheet.column_dimensions[get_column_letter(index)].width = max(13, width)
+
+
+def excel(rows):
+    wb = Workbook()
+    wb.active.title = '测试明细'
+    table_sheet(wb.active, list(COLUMNS.values()), detail(rows))
+    stats = metrics(rows)
+    totals = [{'dimension':'整体','group':'当前范围', **stats}, *summaries(rows)]
+    headers = ['维度', '组别', *stats]
+    table_sheet(wb.create_sheet('统计汇总'), headers,
+                ([x['dimension'],x['group'],*(x[k] for k in stats)] for x in totals))
+    table_sheet(wb.create_sheet('异常明细'), list(COLUMNS.values()), detail(anomalies(rows)))
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+def font_name():
+    name = 'RecorderChinese'
+    if name in pdfmetrics.getRegisteredFontNames():
+        return name
+    windir = Path(os.environ.get('WINDIR', 'C:/Windows')) / 'Fonts'
+    for candidate in ('msyh.ttc', 'simsun.ttc', 'simhei.ttf'):
+        path = windir / candidate
+        if path.is_file():
+            try:
+                pdfmetrics.registerFont(TTFont(name, str(path), subfontIndex=0))
+                return name
+            except (OSError, ValueError, TTFError):
+                continue
+    raise ValueError('找不到可嵌入 PDF 的中文字体。请安装 Windows 简体中文字体（微软雅黑、宋体或黑体）。')
+
+
+def picked_evidence(rows, image_selection):
+    if image_selection is not None:
+        return [(row, e) for row in rows for e in row['evidence'] if e['id'] in image_selection]
+    return [(row, e) for row in anomalies(rows) for e in row['evidence'] if e['kind'] == '现场']
+
+
+def proof_name(row, evidence):
+    return f"图片/{row['seq']:04}_{evidence['id']}.{evidence['file'].rsplit('.',1)[-1]}"
+
+
+def pdf(store, day, rows, query, evidence):
+    out = io.BytesIO()
+    font = font_name()
+    doc = SimpleDocTemplate(out, pagesize=A4, leftMargin=43, rightMargin=43, topMargin=38, bottomMargin=41,
+                            title=f'{day} 搬箱稳定性测试报告')
+    dark, muted, pale = colors.HexColor('#183644'), colors.HexColor('#486273'), colors.HexColor('#eff4f5')
+    styles = {
+        'title': ParagraphStyle('title',fontName=font,fontSize=24,leading=32,textColor=dark,wordWrap='CJK'),
+        'heading': ParagraphStyle('heading',fontName=font,fontSize=13,leading=20,spaceBefore=13,spaceAfter=5,textColor=dark,keepWithNext=True,wordWrap='CJK'),
+        'text': ParagraphStyle('text',fontName=font,fontSize=9.5,leading=14.5,textColor=dark,wordWrap='CJK'),
+        'muted': ParagraphStyle('muted',fontName=font,fontSize=8.5,leading=13,textColor=muted,wordWrap='CJK'),
+        'white': ParagraphStyle('white',fontName=font,fontSize=8.5,leading=12,textColor=colors.white,wordWrap='CJK'),
+    }
+    def p(value, style='text'):
+        return Paragraph(escape(str(value)).replace('\n','<br/>'), styles[style])
+
+    def table(headers, values, widths):
+        data = [[p(v,'white') for v in headers]] + [[p(v) for v in line] for line in values]
+        item = LongTable(data,colWidths=widths,repeatRows=1,hAlign='LEFT',splitInRow=1)
+        item.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),dark),('ROWBACKGROUNDS',(0,1),(-1,-1),[colors.white,pale]),
+                                  ('VALIGN',(0,0),(-1,-1),'TOP'),('BOTTOMPADDING',(0,0),(-1,-1),6),
+                                  ('TOPPADDING',(0,0),(-1,-1),6)]))
+        return item
+
+    stats = metrics(rows)
+    filter_labels = {**COLUMNS, 'phase_id':'阶段 ID', 'mode':'结果筛选'}
+    scope = ' · '.join(f'{filter_labels.get(k,k)} {v}' for k,v in query.items() if v) or '所选日期全部记录'
+    story = [p('搬箱稳定性测试报告','title'), p(f'{day}　｜　{scope}','muted'), Spacer(1,13),
+             p(f"放置到位率 {stats['到位率']}。共 {stats['总记录']} 条，待确认 {stats['待确认']} 条，"
+               f"放置错误 {stats['放置错误']} 次，归并问题 {stats['合并问题数']} 起，执行异常 {stats['执行异常']} 次。"),
+             p('到位率按现场确认的到位次数除以已判定到位或未到位的次数。待确认及未放置不计入该分母。','muted'),
+             p('结果汇总','heading'), table(['抓取成功','抓取失败','已放置','到位','未到位','未放置','异常'],
+                   [[stats[k] for k in ('抓取成功','抓取失败','已放置','到位','未到位','未放置','执行异常')]], [72]*7),
+             p('测试阶段与条件','heading')]
+    phases = sorted({(r['phase'],r['pick_method'],r['place_method'],r['conditions']) for r in rows})
+    story.append(table(['阶段','拆垛方式','码垛方式','条件／版本'], phases, [86,103,103,212]) if phases else p('本范围无记录。'))
+    groups = [g for g in summaries(rows) if g['dimension'] in ('任务','阶段','当前箱色','问题类别')]
+    if groups:
+        story += [p('分组复盘','heading'), table(['维度','组别','样本','抓取成功','已放置','放置错误','到位率'],
+                 ([g[k] for k in ('dimension','group','总记录','抓取成功','已放置','放置错误','到位率')] for g in groups),
+                 [102,111,40,57,48,56,90])]
+    issues = anomalies(rows)
+    if issues:
+        story += [p('异常明细','heading'), table(['序号／任务','时间／格位','箱色／下层','结果／异常'],
+                  ([f"{r['seq']} / {r['task_number'] or '—'}", f"{r['occurred'][11:19]}\n{r['pick_slot']} → {r['place_slot']}",
+                    f"{r['color']} / {r['lower_report']}",
+                    f"{r['outcome']} / {r['quality']}\n" + ' · '.join(v for v in (r['pick_method'],r['place_method'],
+                    r['issue'],r['direction'],r['description'],r['robot_message']) if v)] for r in issues),
+                  [63,118,78,245])]
+    photos = []
+    for row, item in evidence:
+        try:
+            with Image.open(store.images / item['file']) as source_image:
+                frame = ImageOps.exif_transpose(source_image).convert('RGB')
+                frame.thumbnail((1150,800))
+                compressed = io.BytesIO()
+                frame.save(compressed, 'JPEG',quality=82)
+                compressed.seek(0)
+                max_w, max_h = 338, 199
+                scale = min(max_w/frame.width,max_h/frame.height)
+                photos.append([p(f"第 {row['seq']} 条 · {item['label']}", 'muted'),
+                               ReportImage(compressed,width=frame.width*scale,height=frame.height*scale,hAlign='LEFT'),Spacer(1,9)])
+        except OSError:
+            photos.append([p(f"第 {row['seq']} 条图片无法读取 · {item['label']}",'muted')])
+    if photos:
+        story.append(KeepTogether([p('照片证据','heading'), *photos[0]]))
+        story.extend(KeepTogether(block) for block in photos[1:])
+
+    def footer(canvas, document):
+        canvas.setFont(font,8)
+        canvas.setFillColor(muted)
+        canvas.drawString(43,24,day+'  搬箱测试')
+        canvas.drawRightString(A4[0]-43,24,f'第 {document.page} 页')
+
+    doc.build(story,onFirstPage=footer,onLaterPages=footer)
+    return out.getvalue()
+
+
+def build_export(format_, store, day, rows, query, image_selection=None):
+    if format_ == 'csv':
+        return csv_data(list(COLUMNS.values()), detail(rows, csv_format=True))
+    if format_ == 'xlsx':
+        return excel(rows)
+    evidence = picked_evidence(rows,image_selection)
+    if format_ == 'pdf':
+        return pdf(store,day,rows,query,evidence)
+    if format_ != 'zip':
+        raise ValueError('不支持该导出格式')
+    out = io.BytesIO()
+    manifest = []
+    with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
+        archive.writestr('测试明细.csv',csv_data(list(COLUMNS.values()),detail(rows, csv_format=True)))
+        archive.writestr('测试记录.xlsx',excel(rows))
+        archive.writestr('测试报告.pdf',pdf(store,day,rows,query,evidence))
+        for row,item in evidence:
+            filename = proof_name(row,item)
+            path = store.images / item['file']
+            if path.is_file():
+                archive.write(path,filename)
+            manifest.append((row['seq'],row['task_number'],row['outcome'],item['label'],row['source'] or '',
+                             filename if path.is_file() else '', '已收录' if path.is_file() else '图片不可读'))
+        archive.writestr('图片清单.csv',csv_data(('序号','任务号','现场结果','说明','源目录','包内路径','状态'),manifest))
+    return out.getvalue()
