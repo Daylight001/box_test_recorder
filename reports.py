@@ -20,18 +20,18 @@ from reportlab.platypus import Image as ReportImage, KeepTogether, LongTable, Pa
 from model import csv_data, execution_anomaly, is_error, metrics, summaries
 
 COLUMNS = {'seq':'序号', 'id':'记录 ID', 'occurred':'测试时间', 'task_number':'任务号', 'task_id':'机器人任务 ID',
-           'pick_slot':'取箱格位', 'place_slot':'放箱格位', 'actual_slot':'实际格位', 'effective_pallet':'放置托盘／站位',
+           'pick_slot':'取箱格位', 'place_slot':'放箱格位',
            'phase':'阶段', 'conditions':'阶段条件', 'pick_method':'拆垛方式', 'place_method':'码垛方式',
-           'color':'当前箱色', 'lower_report':'下层箱色', 'occupancy':'实际占用',
-           'outcome':'现场结果', 'quality':'到位判定', 'issue':'异常类型', 'direction':'偏移方向', 'incident':'归并问题号',
+           'color':'当前箱色', 'lower_report':'下层箱色',
+           'outcome':'现场结果', 'quality':'到位判定', 'issue':'异常类型', 'direction':'偏移方向',
            'pick_status':'机器抓取', 'place_status':'机器放置', 'robot_pick_code':'抓取错误码', 'robot_place_code':'放置错误码',
            'robot_message':'机器说明', 'description':'异常说明', 'notes':'备注', 'source':'机器人执行目录',
-           'source_time':'机器人时间', 'source_warning':'来源提示', 'job_id':'机器人作业 ID', 'attachment_count':'图片数'}
+           'source_time':'JSON 开始时间', 'source_warning':'来源提示', 'job_id':'机器人作业 ID', 'attachment_count':'图片数'}
 BASE_MIME = {'csv':'text/csv; charset=utf-8', 'xlsx':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
              'pdf':'application/pdf','zip':'application/zip'}
 
 
-COORDINATE_COLUMNS = {'pick_slot', 'place_slot', 'actual_slot'}
+COORDINATE_COLUMNS = {'pick_slot', 'place_slot'}
 
 
 def detail(rows, csv_format=False):
@@ -141,7 +141,7 @@ def pdf(store, day, rows, query, evidence):
     scope = ' · '.join(f'{filter_labels.get(k,k)} {v}' for k,v in query.items() if v) or '所选日期全部记录'
     story = [p('搬箱稳定性测试报告','title'), p(f'{day}　｜　{scope}','muted'), Spacer(1,13),
              p(f"放置到位率 {stats['到位率']}。共 {stats['总记录']} 条，待确认 {stats['待确认']} 条，"
-               f"放置错误 {stats['放置错误']} 次，归并问题 {stats['合并问题数']} 起，执行异常 {stats['执行异常']} 次。"),
+               f"放置错误 {stats['放置错误']} 次，执行异常 {stats['执行异常']} 次。"),
              p('到位率按现场确认的到位次数除以已判定到位或未到位的次数。待确认及未放置不计入该分母。','muted'),
              p('结果汇总','heading'), table(['抓取成功','抓取失败','已放置','到位','未到位','未放置','异常'],
                    [[stats[k] for k in ('抓取成功','抓取失败','已放置','到位','未到位','未放置','执行异常')]], [72]*7),

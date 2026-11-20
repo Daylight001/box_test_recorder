@@ -9,6 +9,8 @@ import zipfile
 from pathlib import Path
 from contextlib import nullcontext
 
+from app import Application
+from connections import ConnectionSettings, Endpoint, SUPPORTED_PASSWORD_STORAGE
 from openpyxl import load_workbook
 from PIL import Image
 
@@ -78,9 +80,25 @@ class Verification(unittest.TestCase):
         self.assertEqual([r['id'] for r in filtered(rows,{'mode':'放置错误','color':'蓝色'})],[manual])
         self.store.save(self.form('10:06:00','09',outcome='异常',quality='到位',issue='放置后执行异常'))
         rows=self.store.rows(DAY)
-        self.assertEqual(rows[-1]['lower_report'],'未记录')
+        self.assertEqual(rows[-1]['lower_report'],'黄色')
         self.assertEqual(metrics(rows)['到位率'],'2/3 · 66.67%')
         self.assertEqual(metrics(rows)['执行异常'],1)
+
+    def test_lower_color_uses_confirmed_previous_layer_and_stops_at_rebuild(self):
+        lower = self.store.save(self.form('10:00:00','05',color='黄色'))
+        upper = self.store.save(self.form('10:01:00','09',outcome='放置失败',quality='未到位',issue='放偏'))
+        rows = {row['id']:row for row in self.store.rows(DAY)}
+        self.assertEqual(rows[upper]['lower_report'],'黄色')
+        self.assertEqual(rows[upper]['lower_hint']['seq'],rows[lower]['seq'])
+        self.assertEqual(self.store.preview_lower(DAY,{**rows[upper],'place_slot':'1-1-1'})['status'],'not_applicable')
+        rebuild = self.store.save(self.form('10:02:00','05',place_slot='1-1-1',color='灰色'))
+        self.assertEqual(next(r for r in self.store.rows(DAY) if r['id']==rebuild)['lower_report'],'不适用')
+        after = self.store.save(self.form('10:03:00','09',outcome='放置失败',quality='未到位',issue='放偏'))
+        self.assertEqual(next(r for r in self.store.rows(DAY) if r['id']==after)['lower_report'],'未记录')
+        self.store.save(self.form('10:04:00','05',color='蓝色',outcome='待确认',quality='未确认'))
+        manual = self.store.save(self.form('10:05:00','09',outcome='放置失败',quality='未到位',issue='放偏',lower_color='灰色'))
+        row = next(r for r in self.store.rows(DAY) if r['id']==manual)
+        self.assertEqual((row['lower_hint'],row['lower_report']),({},'灰色'))
 
     def test_download_tree_filter_and_recovery(self):
         first=self.fixture(TASK5,'05'); self.fixture(TASK9,'09')
@@ -215,6 +233,40 @@ class Verification(unittest.TestCase):
         reader.last_check = 0
         self.assertEqual(reader.refresh(DAY)['refreshed'],1)
         self.assertEqual(len(self.store.rows(DAY)),2)
+
+    def test_robot_directory_time_and_custom_color(self):
+        dirname = '17-14-58-807159_1-2-3_to_1-1-2'
+        folder = self.fixture(dirname, '05')
+        task = folder / 'task.json'
+        payload = json.loads(task.read_text(encoding='utf-8'))
+        payload['started_at'] = f'{DAY}T17:15:00.208254'
+        task.write_text(json.dumps(payload), encoding='utf-8')
+        self.store.ingest(DAY, scan(self.source, DAY))
+        row, = self.store.rows(DAY)
+        data = self.form('17:15:01', '05', color='深红色', outcome='异常', quality='未放置', issue='手动停止')
+        self.store.save(data, row['id'])
+        row, = self.store.rows(DAY)
+        self.assertEqual(row['occurred'], f'{DAY}T17:14:58.807159')
+        self.assertEqual(row['source_time'], f'{DAY}T17:15:00.208254')
+        self.assertEqual(row['issue'], '手动停止')
+        self.store.save({**data, 'color':'蓝色'}, row['id'])
+        self.assertIn('深红色', self.store.colors())
+
+    def test_connection_settings_and_isolated_records(self):
+        application = Application(self.root/'connections', None)
+        default = Endpoint()
+        manual_id = application.store.save(self.form('10:00:00','05'))
+        alternate = {'host':'192.0.2.2','port':2222,'user':'tester','root':'/var/lib/test data','password':'dpapi-verification',
+                     'remember':SUPPORTED_PASSWORD_STORAGE}
+        application.post('/api/connection', alternate)
+        self.assertFalse(application.store.rows(DAY))
+        connection = ConnectionSettings(application.home)
+        self.assertEqual(connection.endpoint, Endpoint.parse(alternate))
+        self.assertNotIn(alternate['password'], connection.path.read_text(encoding='utf-8'))
+        self.assertEqual(connection.password, alternate['password'] if SUPPORTED_PASSWORD_STORAGE else None)
+        self.assertNotIn('password', connection.public())
+        application.post('/api/connection', {'host':default.host,'user':default.user,'root':default.root})
+        self.assertEqual(application.store.rows(DAY)[0]['id'], manual_id)
 
     def test_historical_records(self):
         original=Path(__file__).resolve().parents[2]/'data'/'原始数据'

@@ -2,6 +2,12 @@
 const $ = id => document.getElementById(id);
 const token = document.querySelector('meta[name="recorder-token"]').content;
 const editor = $('editor');
+const editDialog = $('edit-dialog');
+const photoTypes = {'image/png':'png','image/jpeg':'jpg','image/webp':'webp'};
+const pendingPhotos = [];
+let lowerHint = {}, lowerRequest = 0;
+let nextPastedPhoto = 1;
+let savingRecord = false;
 const dimensions = ['任务','当前箱色','问题类别','阶段','拆垛方式','码垛方式'];
 let state, current, currentJob, pollId, lastScanOk = false;
 let syncRequest, syncDay, lastSync, syncRevision;
@@ -49,23 +55,34 @@ function selectOptions(el, list, empty=null, value=el.value) {
   if ([...el.options].some(option=>option.value===String(value))) el.value = String(value);
 }
 
+let viewName = 'records';
+let catalog, catalogRequest = 0, folder, folderRequest = 0, reportRequest = 0;
+const chosenSources = new Set();
+
 function showView(view) {
+  viewName = view;
+  for (const id of ['daybar','kpis','main-filters']) $(id).hidden = view==='exports';
   for (const tab of document.querySelectorAll('.tab')) {
     const active = tab.dataset.view === view;
     tab.classList.toggle('active',active);
     if (active) tab.setAttribute('aria-current','page'); else tab.removeAttribute('aria-current');
     $(`view-${tab.dataset.view}`).hidden = !active;
   }
+  if (view==='exports' && state) openDelivery();
 }
 
 function render() {
   const opt = state.options;
   $('day-info').textContent = state.phases.at(-1).name;
-  $('robot-info').textContent = state.replay ? '本地历史回放' : `纪灵机器人 · ${state.robot}`;
+  $('robot-info').textContent = state.replay ? '本地历史回放' : `机器人 ${state.robot}`;
   $('connection').classList.toggle('ready',state.replay || lastScanOk);
   $('connection-text').textContent = state.replay ? '历史回放' : lastScanOk ? '最近读取成功' : state.ssh_configured ? '已设 SSH 凭据' : '连接设置';
   $('connection').disabled = state.replay;
-  $('download-note').textContent = `当天 ${state.all_totals['待确认']} 条待确认 · 当前筛选 ${state.stats['总记录']} 条`;
+  $('delivery-robot').textContent = state.replay ? '本地历史回放' : `当前机器人 ${state.robot}`;
+  if (catalog && catalog.profile !== state.profile) {
+    clearCatalog();
+    $('remote-day-options').innerHTML = options([], '选择机器人日期');
+  }
   const [fraction, rate] = state.all_totals['到位率'].split(' · ');
   $('kpis').innerHTML = `<div class="kpi lead"><span>放置到位率</span><strong>${html(rate)}</strong><small>${html(fraction)} 到位</small></div>`
     + ['总记录','待确认','放置错误','执行异常'].map(key=>
@@ -97,7 +114,7 @@ function render() {
 
 function renderGroups() {
   const groups = state.groups.filter(g=>g.dimension===$('dimension').value);
-  $('stats-note').textContent = `当前范围 ${state.stats['总记录']} 条 · 到位率 ${state.stats['到位率']} · 合并后问题 ${state.stats['合并问题数']} 起`;
+  $('stats-note').textContent = `当前范围 ${state.stats['总记录']} 条 · 到位率 ${state.stats['到位率']}`;
   $('groups').innerHTML = groups.map((g,i)=>`<tr><td>${html(g.group)}</td>${['总记录','抓取成功','已放置','放置错误','执行异常','待确认','到位率'].map(k=>`<td>${html(g[k])}</td>`).join('')}<td><button data-group="${i}">查看明细</button></td></tr>`).join('');
 }
 
@@ -121,6 +138,7 @@ function groupedFilter(index) {
 
 function showMachine(row) {
   $('machine-meta').textContent = row ? [row.source ? `机器人抓／放 ${row.pick_status}／${row.place_status}` : '手工记录',
+    row.source && `源目录 ${row.source}`, row.source_time && `JSON 开始 ${row.source_time.slice(11,19)}`,
     row.task_id,row.robot_pick_code,row.robot_place_code,row.robot_message,row.source_warning].filter(Boolean).join(' · ') : '';
 }
 
@@ -130,11 +148,18 @@ function fillEditor(payload={}) {
   const time = row?.occurred || (day()===state.now.slice(0,10) ? localTimestamp() : day()+'T12:00:00');
   const phase = [...state.phases].reverse().find(x=>x.started.slice(0,19)<=time.slice(0,19)) || state.phases[0];
   fields('occurred').value = time.slice(0,19);
+  fields('occurred').readOnly = Boolean(row?.source);
+  $('time-source').textContent = row?.source ? '来自机器人执行目录' : '';
+  $('record-details').open = !row?.source;
   const tasks = opt.tasks.map(x=>[x.number,`${x.number} · ${x.pick} → ${x.place}${x.verified?'':'（待现场核对）'}`]);
   if (row?.task_number && !opt.tasks.some(t=>t.number===row.task_number)) tasks.push([row.task_number,row.task_number]);
   selectOptions(fields('task_number'),tasks,'其他 / 未知',row?.task_number||'');
   selectOptions(fields('phase_id'),state.phases.map(x=>[x.id,x.name]),null,row?.phase_id||phase.id);
-  selectOptions(fields('color'),opt.colors,null,row?.color||'未知');
+  selectOptions(fields('color'),[...opt.colors,['__custom__','添加新颜色…']],null,row?.color||'未知');
+  fields('color_custom').value='';
+  updateCustomColor();
+  lowerRequest++;
+  lowerHint = row?.lower_hint || {};
   selectOptions(fields('lower_color'),opt.colors,'未记录',row?.lower_color||'');
   selectOptions(fields('outcome'),opt.outcomes,null,row?.outcome||'待确认');
   selectOptions(fields('quality'),opt.quality,null,row?.quality||'未确认');
@@ -142,15 +167,13 @@ function fillEditor(payload={}) {
   selectOptions(fields('direction'),opt.directions,'未选',row?.direction||'');
   $('pick-methods').innerHTML = options([...new Set([...opt.picks,...state.methods.pick_method])]);
   $('place-methods').innerHTML = options([...new Set([...opt.places,...state.methods.place_method])]);
-  for (const key of ['pick_slot','place_slot','occupancy','pallet','actual_slot','description','notes','incident']) fields(key).value = row?.[key] || '';
+  for (const key of ['pick_slot','place_slot','description','notes']) fields(key).value = row?.[key] || '';
   for (const [key, defaults] of [['pick_method',opt.picks],['place_method',opt.places]]) {
     selectOptions(fields(key),[...new Set([...defaults,...state.methods[key],phase[key],row?.[key]].filter(Boolean))],null,row?.[key] || phase[key]);
   }
   $('edit-title').textContent = row ? `编辑第 ${row.seq} 条记录` : '手工新增测试';
   showMachine(row);
-  $('pallet-hint').textContent = row?.effective_pallet ? `当前 ${row.effective_pallet}` : '';
   $('template-warning').textContent = '';
-  $('upload').value = '';
   $('photos').hidden = !row?.source;
   $('link-box').hidden = !payload.candidates?.length;
   selectOptions($('link-candidate'),(payload.candidates||[]).map(x=>[x.id,`第 ${x.seq} 条 · ${x.occurred.slice(11,19)} · ${x.task_number || '未知任务'}`]),'选择候选','');
@@ -161,7 +184,41 @@ function fillEditor(payload={}) {
 
 function updateLowerReview() {
   const outcome = fields('outcome').value;
-  $('lower-review').hidden = !['放置失败','异常'].includes(outcome) && !fields('issue').value && !fields('lower_color').value;
+  const details = ['放置失败','异常'].includes(outcome) || Boolean(fields('issue').value || fields('lower_color').value || fields('description').value);
+  $('exception-fields').hidden = !details;
+  $('lower-review').hidden = !details;
+  const select = fields('lower_color');
+  const manual = select.value;
+  const applicable = lowerHint.status !== 'not_applicable';
+  const inferred = applicable && !manual && lowerHint.status === 'inferred';
+  select.hidden = !applicable || inferred;
+  $('lower-color-note').textContent = !applicable ? '首层，无下层箱子。' : inferred
+    ? `${lowerHint.color} · 自动读取第 ${lowerHint.seq} 条${lowerHint.task ? `（任务 ${lowerHint.task}）` : ''}，放在 ${lowerHint.slot}`
+    : manual ? '使用这条记录已手工填写的颜色。' : '没有可靠的下层颜色记录，可手工填写。';
+}
+
+async function refreshLowerHint() {
+  const ticket = ++lowerRequest;
+  lowerHint = {};
+  updateLowerReview();
+  const slot = fields('place_slot').value.trim();
+  const occurred = fields('occurred').value;
+  if (!/^\d+-\d+-\d+$/.test(slot) || !occurred) return;
+  try {
+    const next = await api('/api/lower-color',{day:day(),profile:state.profile,id:current,place_slot:slot,
+                                           occurred,phase_id:fields('phase_id').value});
+    if (ticket!==lowerRequest || !editDialog.open) return;
+    lowerHint = next;
+    updateLowerReview();
+  } catch (error) {
+    if (ticket===lowerRequest && editDialog.open) $('lower-color-note').textContent = `查询失败，可手工填写。${error.message}`;
+  }
+}
+
+function updateCustomColor() {
+  const enabled = fields('color').value === '__custom__';
+  $('custom-color').hidden = !enabled;
+  fields('color_custom').required = enabled;
 }
 
 function renderQuick() {
@@ -174,11 +231,12 @@ function renderPhotos(payload) {
 }
 
 async function openRecord(id) {
-  current = id;
   const payload = id ? await api(`/api/record/${id}?${params({})}`) : {};
+  if (!editDialog.open || current !== id) clearPendingPhotos();
+  current = id;
   fillEditor(payload);
   notice('',false,'editor-notice');
-  if (!$('edit-dialog').open) $('edit-dialog').showModal();
+  if (!editDialog.open) editDialog.showModal();
 }
 
 function updatePhotoCount() { $('selection-count').textContent = `已在当前窗口勾选 ${selectedPhotos.size} 张图片`; }
@@ -187,9 +245,14 @@ function bytes(count) { return count>=1048576 ? `${(count/1048576).toFixed(1)} M
 function renderJob() {
   const job = currentJob;
   $('jobbar').hidden = !job;
-  for (const id of ['download-all','download-errors','download-filtered','photos']) $(id).disabled = isActive();
+  $('photos').disabled = isActive();
+  updateDownloadButton();
   if (!job) return;
   $('jobbar').classList.toggle('failed',['failed','partial'].includes(job.state));
+  const progress = $('job-progress');
+  progress.hidden = !isActive();
+  if (job.total > 0) { progress.max=job.total; progress.value=job.done || 0; }
+  else progress.removeAttribute('value');
   $('job-name').textContent = job.name;
   $('job-detail').textContent = [job.stage, job.total>0 ? `${job.done}/${job.total} 项` : '', job.bytes?`原始文件 ${bytes(job.bytes)}`:'',
     job.downloaded?`本次传输 ${bytes(job.downloaded)}`:'',job.error_count?`${job.error_count} 项待处理`:'',job.message].filter(Boolean).join(' · ');
@@ -276,21 +339,167 @@ async function scanDay(manual=false) {
   syncRequest = promise;
   return promise;
 }
-async function startDownload(scope,selection) {
-  await startJob('/api/download',{day:day(),scope,filters:selection,destination:$('destination').value});
+const rawScope = () => document.querySelector('[name="raw-scope"]:checked').value;
+const reportFormat = () => document.querySelector('[name="report-format"]:checked').value;
+const formatNames = {xlsx:'Excel',csv:'CSV',pdf:'PDF',zip:'证据包 ZIP'};
+const timeFilter = () => [$('remote-start').value,$('remote-end').value];
+const invalidTime = () => { const [start,end] = timeFilter(); return Boolean(start && end && start>end); };
+
+function clearCatalog() {
+  catalogRequest++;
+  catalog = null;
+  chosenSources.clear();
+  renderCatalog();
 }
 
-async function exportFile(format) {
+function openDelivery() {
+  if (!$('remote-day').value) $('remote-day').value = day();
+  if (!$('report-day').value) $('report-day').value = day();
+  if (state.replay || state.ssh_configured) void loadCatalog();
+  updateReport();
+}
+
+async function loadCatalog() {
+  const selectedDay = $('remote-day').value;
+  if (!selectedDay) return;
+  const profile = state.profile;
+  const ticket = ++catalogRequest;
+  const button = $('load-catalog');
+  button.disabled = true;
+  $('catalog-note').textContent = '正在读取日期和执行目录…';
+  try {
+    const result = await api('/api/download-catalog',{day:selectedDay,profile});
+    if (ticket!==catalogRequest || selectedDay!==$('remote-day').value || result.profile!==state.profile) return;
+    catalog = result;
+    const available = new Set(result.records.map(row=>row.source));
+    for (const name of chosenSources) if (!available.has(name)) chosenSources.delete(name);
+    selectOptions($('remote-day-options'),result.dates,'选择机器人日期',selectedDay);
+    renderCatalog();
+  } catch (error) {
+    if (ticket!==catalogRequest) return;
+    catalog = null;
+    renderCatalog();
+    $('catalog-note').textContent = error.message;
+  } finally {
+    if (ticket===catalogRequest) button.disabled = false;
+  }
+}
+
+function visibleCatalog() {
+  const [start,end] = timeFilter();
+  const scope = rawScope();
+  return invalidTime() ? [] : (catalog?.records || []).filter(row=>{
+    const time = row.occurred.slice(11,16);
+    return (!start || time>=start) && (!end || time<=end) && (scope!=='errors' || row.error);
+  });
+}
+
+function updateDownloadButton() {
+  const scope = rawScope();
+  const rows = visibleCatalog();
+  const wholeDay = scope==='all' && !timeFilter().some(Boolean) && catalog?.dates.includes(catalog.day);
+  const localErrors = scope==='errors' && catalog?.unlinked_errors && !invalidTime();
+  const selected = rows.filter(row=>chosenSources.has(row.source));
+  const allowed = scope==='selected' ? selected.length : wholeDay || rows.length || localErrors;
+  $('start-download').disabled = Boolean(isActive() || !catalog || !allowed);
+  const count = scope==='selected' ? selected.length : rows.length;
+  $('start-download').textContent = wholeDay ? '下载全天原始数据' : scope==='errors' ? '下载放置错误' : count ? `下载 ${count} 条` : '开始下载';
+}
+
+function renderCatalog() {
+  const rows = visibleCatalog();
+  const selectable = rawScope()==='selected';
+  $('catalog-note').textContent = catalog ? `机器人有 ${catalog.dates.length} 个日期目录 · 本日 ${catalog.records.length} 条执行目录` : '选择日期后读取机器人目录。';
+  const errors = '按现场确认的放偏、放错格等「未到位」筛选。';
+  const missing = catalog?.unlinked_errors ? `另有 ${catalog.unlinked_errors} 条手工错误记录未关联原始目录。` : '';
+  $('scope-note').textContent = invalidTime() ? '起始时间不能晚于结束时间。' : selectable ? '勾选要下载的记录。时间留空可查看全天。' : rawScope()==='errors' ? `${errors}${missing}` : timeFilter().some(Boolean) ? '下载时间范围内的完整执行目录，含结束时间所在分钟。' : '时间留空时，下载日期目录内的全部原始文件。';
+  $('catalog-empty').hidden = Boolean(rows.length);
+  $('catalog-empty').textContent = catalog ? '当前范围没有匹配的执行目录。' : '加载后在这里预览当天的执行目录。';
+  $('catalog-rows').innerHTML = rows.map(row=>`<tr><td><input type="checkbox" value="${html(row.source)}" aria-label="勾选 ${html(row.occurred.slice(11,19))} ${html(row.pick_slot)} 到 ${html(row.place_slot)}" ${selectable?'':'disabled'} ${selectable && chosenSources.has(row.source)?'checked':''}></td><td class="time">${html(row.occurred.slice(11,19))}</td><td title="${html(row.source)}">${row.task_number?`<strong>${html(row.task_number)}</strong>　`:''}${html(row.pick_slot)} → ${html(row.place_slot)}</td><td><span class="tag ${row.error?'fail':row.outcome==='放置成功'?'pass':''}">${html(row.outcome)}</span></td></tr>`).join('');
+  const select = $('select-visible');
+  const selected = selectable ? rows.filter(row=>chosenSources.has(row.source)).length : 0;
+  select.disabled = !selectable || !rows.length;
+  select.checked = Boolean(selected && selected===rows.length);
+  select.indeterminate = Boolean(selected && selected<rows.length);
+  updateDownloadButton();
+}
+
+async function startDownload() {
+  const scope = rawScope();
+  const [start,end] = timeFilter();
+  if (!catalog || invalidTime()) return;
+  const data = {day:catalog.day,profile:catalog.profile,destination:$('destination').value,start,end};
+  const rows = visibleCatalog();
+  if (scope==='errors') Object.assign(data,{scope:'filtered',filters:{mode:'放置错误'}});
+  else if (scope==='selected' || start || end) Object.assign(data,{scope:'selected',sources:rows.filter(row=>scope!=='selected' || chosenSources.has(row.source)).map(row=>row.source)});
+  else data.scope = 'all';
+  await startJob('/api/download',data);
+}
+
+async function pickFolder(path) {
+  const ticket = ++folderRequest;
+  notice('正在读取本机目录…',false,'folder-notice');
+  try {
+    const result = await api('/api/download-folders',{path});
+    if (ticket!==folderRequest) return;
+    folder = result;
+    $('folder-path').textContent = folder.path || '此电脑';
+    $('folder-up').disabled = !folder.parent;
+    $('use-folder').disabled = !folder.path;
+    $('folder-list').innerHTML = folder.folders.map((item,index)=>`<button data-folder="${index}" type="button">${html(item.name)}</button>`).join('');
+    notice(folder.folders.length?'':'当前没有子目录。',false,'folder-notice');
+  } catch (error) {
+    if (ticket===folderRequest) notice(error.message,true,'folder-notice');
+  }
+}
+
+function reportFilters() {
+  const scope = $('report-scope').value;
+  if (scope==='errors') return {mode:'放置错误'};
+  if (scope!=='filtered') return {};
   const selection = filters();
+  if ($('report-day').value!==day()) delete selection.phase_id;
+  return selection;
+}
+
+async function updateReport() {
+  const selectedDay = $('report-day').value;
+  const format = reportFormat();
+  $('report-photos').hidden = !['pdf','zip'].includes(format);
+  $('report-export').textContent = `导出 ${formatNames[format]}`;
+  $('report-export').disabled = true;
+  $('report-summary').textContent = selectedDay ? '正在核对本地记录…' : '';
+  $('report-scope').querySelector('[value="filtered"]').disabled = selectedDay!==day();
+  if (selectedDay!==day() && $('report-scope').value==='filtered') $('report-scope').value='all';
+  if (!selectedDay) { $('report-summary').textContent = ''; return; }
+  const ticket = ++reportRequest;
+  try {
+    const result = await api(`/api/state?${new URLSearchParams({day:selectedDay,...reportFilters()})}`);
+    if (ticket!==reportRequest || selectedDay!==$('report-day').value || result.profile!==state.profile) return;
+    $('report-export').disabled = !result.stats['总记录'];
+    $('report-summary').textContent = `将导出 ${result.stats['总记录']} 条 · 其中放置错误 ${result.stats['放置错误']} 条`;
+  } catch (error) {
+    if (ticket===reportRequest) $('report-summary').textContent = error.message;
+  }
+}
+
+async function exportFile() {
+  const format = reportFormat();
+  const reportDay = $('report-day').value;
+  const selection = reportFilters();
   const photo = $('photo-policy').value;
-  if (photo!=='default') selection.images = photo==='selected' && selectedPhotos.size ? [...selectedPhotos].join(',') : ',';
-  const response = await request(`/export/${format}?${params(selection)}`);
-  const blob = await response.blob();
-  const link = document.createElement('a');
-  link.href = URL.createObjectURL(blob);
-  link.download = `搬箱测试_${day()}.${format}`;
-  link.click();
-  setTimeout(()=>URL.revokeObjectURL(link.href),30000);
+  if (photo==='selected') selection.images = [...selectedPhotos].join(',') || ',';
+  if (photo==='none') selection.images = ',';
+  const button = $('report-export');
+  button.disabled = true;
+  try {
+    const response = await request(`/export/${format}?${new URLSearchParams({day:reportDay,...selection})}`);
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(await response.blob());
+    link.download = `搬箱测试_${reportDay}.${format}`;
+    link.click();
+    setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+  } finally { button.disabled = false; }
 }
 
 function openPeriod() {
@@ -308,11 +517,20 @@ function openPeriod() {
 
 for (const tab of document.querySelectorAll('.tab')) tab.onclick = ()=>showView(tab.dataset.view);
 for (const button of document.querySelectorAll('[data-close]')) button.onclick = ()=>$(button.dataset.close).close();
-for (const button of document.querySelectorAll('[data-export]')) button.onclick = guard(()=>exportFile(button.dataset.export));
 for (const field of document.querySelectorAll('.filter')) field.onchange = guard(load);
 $('clear-filters').onclick = guard(async()=>{ document.querySelectorAll('.filter').forEach(el=>el.value=''); await load(); });
 $('day').onchange = guard(async()=>{ $('phase_id').value=''; lastSync=null; syncRevision=null; await load(); if ($('auto-scan').checked) await scanDay(); else syncStatus('点击手动刷新读取所选日期'); });
-$('connection').onclick = ()=>$('config-dialog').showModal();
+$('connection').onclick = ()=>{
+  const form=$('config-form');
+  form.reset();
+  for (const key of ['host','port','user','root']) form.elements[key].value = state.connection[key];
+  form.elements.remember.checked = state.connection.remembered;
+  $('remember-label').hidden = !state.connection.can_remember;
+  form.elements.password.placeholder = state.connection.remembered ? '留空沿用已保存密码' : '留空使用 SSH 密钥';
+  if (currentJob && isActive()) notice('下载或读图完成后即可切换机器人',false,'connection-notice');
+  else notice(state.connection.warning,false,'connection-notice');
+  $('config-dialog').showModal();
+};
 $('dimension').innerHTML = options(dimensions);
 $('dimension').onchange = renderGroups;
 $('groups').onclick = guard(async event=>{ const group=event.target.closest('[data-group]'); if (group) { groupedFilter(Number(group.dataset.group)); await load(); showView('records'); } });
@@ -326,26 +544,94 @@ $('auto-scan').onchange = guard(async()=>{
 });
 setInterval(()=>{ if ($('auto-scan').checked && !syncRequest) void scanDay(); },1000);
 document.addEventListener('visibilitychange',()=>{ if (!document.hidden && $('auto-scan').checked) void scanDay(); });
-$('download-all').onclick = guard(()=>startDownload('all',{}));
-$('download-errors').onclick = guard(()=>startDownload('filtered',{mode:'放置错误'}));
-$('download-filtered').onclick = guard(()=>startDownload('filtered',filters()));
+$('load-catalog').onclick = loadCatalog;
+$('remote-day').onchange = ()=>{ clearCatalog(); $('load-catalog').disabled=false; if ($('remote-day').value) void loadCatalog(); };
+$('remote-day-options').onchange = ()=>{ if ($('remote-day-options').value) { $('remote-day').value=$('remote-day-options').value; $('remote-day').onchange(); } };
+for (const radio of document.querySelectorAll('[name="raw-scope"]')) radio.onchange = renderCatalog;
+for (const id of ['remote-start','remote-end']) $(id).onchange = renderCatalog;
+$('clear-time').onclick = ()=>{ $('remote-start').value=$('remote-end').value=''; renderCatalog(); };
+$('catalog-rows').onchange = event=>{
+  if (event.target.checked) chosenSources.add(event.target.value);
+  else chosenSources.delete(event.target.value);
+  const selected = visibleCatalog().filter(row=>chosenSources.has(row.source)).length;
+  $('select-visible').checked = Boolean(selected && selected===visibleCatalog().length);
+  $('select-visible').indeterminate = Boolean(selected && selected<visibleCatalog().length);
+  updateDownloadButton();
+};
+$('select-visible').onchange = ()=>{
+  for (const row of visibleCatalog()) {
+    if ($('select-visible').checked) chosenSources.add(row.source);
+    else chosenSources.delete(row.source);
+  }
+  renderCatalog();
+};
+$('start-download').onclick = guard(startDownload);
+$('choose-folder').onclick = guard(async()=>{
+  const button = $('choose-folder');
+  const initial = $('destination').value || state.directory;
+  button.disabled = true;
+  button.textContent = '等待选择文件夹…';
+  try {
+    const result = await api('/api/download-native-folder',{path:initial});
+    if (result.path) $('destination').value = result.path;
+    if (result.unavailable) {
+      folder=null; $('folder-path').textContent=''; $('folder-list').replaceChildren();
+      $('folder-up').disabled=$('use-folder').disabled=true;
+      $('folder-dialog').showModal();
+      await pickFolder(initial);
+    }
+  } finally {
+    button.disabled = false;
+    button.textContent = '选择文件夹';
+  }
+});
+$('folder-up').onclick = ()=>{ if (folder?.parent) void pickFolder(folder.parent); };
+$('folder-list').onclick = event=>{ const target=event.target.closest('[data-folder]'); if (target) void pickFolder(folder.folders[Number(target.dataset.folder)].path); };
+$('use-folder').onclick = ()=>{ $('destination').value=folder.path; $('folder-dialog').close(); };
+$('report-day').onchange = $('report-scope').onchange = updateReport;
+for (const radio of document.querySelectorAll('[name="report-format"]')) radio.onchange = updateReport;
+$('report-export').onclick = guard(exportFile);
+$('phase-help').onclick = ()=>{
+  $('phase-help-list').innerHTML = state.phases.map(phase=>`<div><time>${html(phase.started.slice(11,19))}</time><div><strong>${html(phase.name)}</strong><small>${html(phase.pick_method)} / ${html(phase.place_method)}</small>${phase.conditions?`<small>${html(phase.conditions)}</small>`:''}</div></div>`).join('');
+  $('phase-help-dialog').showModal();
+};
 $('retry').onclick = guard(()=>startJob('/api/retry-download',{job:currentJob.id}));
 $('zip-raw').onclick = guard(()=>startJob('/api/zip-raw',{job:currentJob.id}));
 $('dismiss-job').onclick = ()=>{ currentJob=null; renderJob(); };
 $('config-form').onsubmit = guard(async event=>{
   event.preventDefault();
-  await api('/api/connection',{password:event.target.elements.password.value});
-  event.target.reset(); $('config-dialog').close();
-  $('auto-scan').checked = sessionStorage.getItem('box-auto-sync')!=='off';
-  await load(); await scanDay(true);
-});
+  if (isActive()) throw new Error('请等下载或读图结束后再切换机器人');
+  const form = event.target;
+  const submit = form.querySelector('[type=submit]');
+  submit.disabled = true;
+  const auto = $('auto-scan');
+  const wasEnabled = auto.checked;
+  auto.checked = false;
+  try {
+    if (syncRequest) await syncRequest;
+    const entries=Object.fromEntries(new FormData(form));
+    await api('/api/connection',{...entries,remember:form.elements.remember.checked});
+    form.reset(); $('config-dialog').close();
+    lastSync=null; syncRevision=null; lastScanOk=false; currentJob=null; selectedPhotos.clear(); renderJob();
+    document.querySelectorAll('.filter').forEach(el=>el.value='');
+    auto.checked = sessionStorage.getItem('box-auto-sync')!=='off';
+    await load(); await scanDay(true);
+    if (viewName==='exports') { void loadCatalog(); void updateReport(); }
+  } catch (error) {
+    auto.checked = wasEnabled;
+    throw error;
+  } finally { submit.disabled=false; }
+},'connection-notice');
 $('disconnect').onclick = guard(async()=>{
+  $('auto-scan').checked=false;
+  if (syncRequest) await syncRequest;
   await api('/api/connection',{disconnect:true});
-  $('config-form').reset(); $('config-dialog').close(); $('auto-scan').checked=false; lastScanOk=false; lastSync=null; await load(); syncStatus('等待连接机器人');
-});
+  $('config-form').reset(); $('config-dialog').close(); lastScanOk=false; lastSync=null; syncRevision=null;
+  await load(); syncStatus('等待连接机器人');
+},'connection-notice');
 $('period-form').onsubmit = guard(async event=>{
   event.preventDefault();
-  await api('/api/period',{day:day(),...Object.fromEntries(new FormData(event.target))});
+  await api('/api/period',{day:day(),profile:state.profile,...Object.fromEntries(new FormData(event.target))});
   $('period-dialog').close(); await load();
 },'period-notice');
 $('editor-task').onchange = ()=>{
@@ -353,11 +639,15 @@ $('editor-task').onchange = ()=>{
   if (!task) return;
   fields('pick_slot').value=task.pick; fields('place_slot').value=task.place;
   $('template-warning').textContent=task.verified?'':'该模板尚需按机器人实际坐标现场核对';
+  void refreshLowerHint();
 };
 fields('phase_id').onchange = ()=>{
   const phase=state.phases.find(x=>String(x.id)===fields('phase_id').value);
   if (phase) { fields('pick_method').value=phase.pick_method; fields('place_method').value=phase.place_method; }
+  void refreshLowerHint();
 };
+fields('place_slot').onchange = fields('occurred').onchange = refreshLowerHint;
+fields('lower_color').onchange = updateLowerReview;
 $('quick-results').onclick = event=>{
   const status=event.target.closest('[data-outcome]')?.dataset.outcome;
   if (!status) return;
@@ -367,8 +657,16 @@ $('quick-results').onclick = event=>{
   if (status==='待确认') fields('quality').value='未确认';
   renderQuick();
   updateLowerReview();
+  if (!$('exception-fields').hidden) void refreshLowerHint();
 };
-fields('issue').onchange = updateLowerReview;
+fields('issue').onchange = ()=>{
+  if (fields('issue').value==='手动停止' && fields('outcome').value==='待确认') {
+    fields('outcome').value='异常';
+    renderQuick();
+  }
+  updateLowerReview();
+};
+fields('color').onchange = ()=>{ updateCustomColor(); if (! $('custom-color').hidden) fields('color_custom').focus(); };
 $('record-images').onchange = event=>{
   const id=Number(event.target.dataset.image);
   if (!id) return;
@@ -376,34 +674,125 @@ $('record-images').onchange = event=>{
   updatePhotoCount();
 };
 $('link-record').onclick = guard(async()=>{
-  await api('/api/link',{day:day(),manual:current,auto:$('link-candidate').value});
+  await api('/api/link',{day:day(),profile:state.profile,manual:current,auto:$('link-candidate').value});
   await openRecord(current); await load(); notice('已关联机器人记录',false,'editor-notice');
 },'editor-notice');
 $('photos').onclick = guard(async()=>{
-  await startJob('/api/photos',{day:day(),id:current}); notice('正在读取头摄照片',false,'editor-notice');
+  await startJob('/api/photos',{day:day(),profile:state.profile,id:current}); notice('正在读取头摄照片',false,'editor-notice');
 },'editor-notice');
+function photoFeedback(message='', error=false) {
+  const feedback = $('photo-feedback');
+  feedback.textContent = message;
+  feedback.hidden = !message;
+  feedback.classList.toggle('photo-error',error);
+}
+
+function renderPendingPhotos() {
+  const list = $('pending-photos');
+  list.hidden = !pendingPhotos.length;
+  list.innerHTML = pendingPhotos.map(({file,preview},index)=>
+    `<li><img src="${html(preview)}" alt=""><span>${html(file.name)}</span><button type="button" data-remove-photo="${index}" aria-label="移除 ${html(file.name)}" ${savingRecord?'disabled':''}>移除</button></li>`).join('');
+}
+
+function removePendingPhoto(index) {
+  const [photo] = pendingPhotos.splice(index,1);
+  if (photo) URL.revokeObjectURL(photo.preview);
+}
+
+function clearPendingPhotos() {
+  while (pendingPhotos.length) removePendingPhoto(pendingPhotos.length-1);
+  nextPastedPhoto = 1;
+  $('upload').value = '';
+  photoFeedback();
+  renderPendingPhotos();
+}
+
+function addPhotos(files, pasted=false) {
+  const failures=[];
+  let added=0;
+  for (const file of files) {
+    const mime = file.type || (/\.png$/i.test(file.name) ? 'image/png' : /\.jpe?g$/i.test(file.name) ? 'image/jpeg' : /\.webp$/i.test(file.name) ? 'image/webp' : '');
+    const extension = photoTypes[mime];
+    if (!extension || !file.size || file.size>15000000) {
+      failures.push(`${file.name || '图片'}须为不超过 15 MB 的 PNG、JPG 或 WebP`);
+      continue;
+    }
+    const attachment = pasted ? new File([file],`剪贴板图片_${localTimestamp().replace(/[:T]/g,'-')}_${nextPastedPhoto++}.${extension}`,{type:mime}) : file;
+    pendingPhotos.push({file:attachment,preview:URL.createObjectURL(attachment)});
+    added++;
+  }
+  renderPendingPhotos();
+  const message = added ? `已添加 ${added} 张，保存记录时上传。` : '';
+  photoFeedback([message,...failures].filter(Boolean).join(' '),Boolean(failures.length));
+}
+
+$('upload').onchange = event=>{
+  if (!savingRecord) addPhotos(event.target.files);
+  event.target.value = '';
+};
+$('pending-photos').onclick = event=>{
+  const remove = event.target.closest('[data-remove-photo]');
+  if (!remove || savingRecord) return;
+  removePendingPhoto(Number(remove.dataset.removePhoto));
+  renderPendingPhotos();
+  photoFeedback(pendingPhotos.length ? `还有 ${pendingPhotos.length} 张待保存。` : '');
+};
+editDialog.addEventListener('paste',event=>{
+  if (!editDialog.open || !event.clipboardData) return;
+  const clipboard = event.clipboardData;
+  const files = [...clipboard.files].filter(file=>file.type.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(file.name));
+  if (!files.length) {
+    for (const item of clipboard.items) {
+      if (item.kind !== 'file' || !item.type.startsWith('image/')) continue;
+      const file = item.getAsFile();
+      if (file) files.push(file);
+    }
+  }
+  if (!files.length) return;
+  event.preventDefault();
+  if (!savingRecord) addPhotos(files,true);
+});
+editDialog.addEventListener('close',()=>{ if (!editDialog.open) clearPendingPhotos(); });
+editDialog.addEventListener('cancel',event=>{ if (savingRecord) event.preventDefault(); });
+
 editor.onsubmit = guard(async event=>{
   event.preventDefault();
+  if (savingRecord) return;
   const submit=editor.querySelector('[type=submit]');
-  submit.disabled=true;
+  const close=editor.querySelector('[data-close]');
+  const profile = state.profile;
+  savingRecord=true;
+  submit.disabled=close.disabled=$('upload').disabled=true;
+  renderPendingPhotos();
   try {
-    const result=await api('/api/save',{day:day(),id:current,...Object.fromEntries(new FormData(editor))});
+    const values=Object.fromEntries(new FormData(editor));
+    if (values.color==='__custom__') {
+      values.color=values.color_custom.trim();
+      if (!values.color) throw new Error('请填写新增颜色的名称');
+    }
+    const result=await api('/api/save',{day:day(),id:current,profile,...values});
     current=result.id;
     const failures=[];
-    const attached=[];
-    for (const file of $('upload').files) {
-      try { await api(`/api/upload?${new URLSearchParams({id:current,name:file.name})}`,file,true); attached.push(file); }
-      catch (error) { failures.push(`${file.name} · ${error.message}`); }
+    for (const [index,{file}] of [...pendingPhotos].entries()) {
+      try { await api(`/api/upload?${new URLSearchParams({id:current,name:file.name,profile})}`,file,true); }
+      catch (error) { failures.push(`${file.name} · ${error.message}`); pendingPhotos[index].failed = true; }
+    }
+    for (let index=pendingPhotos.length-1; index>=0; index--) {
+      if (!pendingPhotos[index].failed) removePendingPhoto(index);
+      else delete pendingPhotos[index].failed;
     }
     if (failures.length) {
-      const retryFiles = new DataTransfer();
-      for (const file of $('upload').files) if (!attached.includes(file)) retryFiles.items.add(file);
       const payload=await api(`/api/record/${current}?${params({})}`);
-      fillEditor(payload); $('upload').files=retryFiles.files;
+      fillEditor(payload);
+      photoFeedback(`还有 ${pendingPhotos.length} 张未上传，可重试或移除。`,true);
       throw new Error(`记录已保存。照片上传失败 ${failures.join('；')}`);
     }
-    $('edit-dialog').close(); await load(); notice('测试记录已保存');
-  } finally { submit.disabled=false; }
+    editDialog.close(); await load(); notice('测试记录已保存');
+  } finally {
+    savingRecord=false;
+    submit.disabled=close.disabled=$('upload').disabled=false;
+    renderPendingPhotos();
+  }
 },'editor-notice');
 
 guard(async()=>{

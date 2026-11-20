@@ -18,7 +18,7 @@ PICK_METHODS = ('双臂直抓', '侧拉式抓')
 PLACE_METHODS = ('双臂直放', '侧推式放')
 OUTCOMES = ('待确认', '放置成功', '放置失败', '异常')
 QUALITY = ('未确认', '到位', '未到位', '未放置')
-ISSUES = ('放偏', '放错格', '抓取失败', '放置中断', '目标位置占用', '感知／定位异常', '放置后执行异常', '其他')
+ISSUES = ('放偏', '放错格', '抓取失败', '放置中断', '目标位置占用', '感知／定位异常', '放置后执行异常', '手动停止', '其他')
 DIRECTIONS = ('前', '后', '左', '右', '多方向', '方向未记录')
 CAPTURE = re.compile(r'(?P<time>\d{2}-\d{2}-\d{2}-\d{6})_(?P<pick>\d+-\d+-\d+)_to_(?P<place>\d+-\d+-\d+)')
 SLOT = re.compile(r'[1-9]\d{0,2}-[1-9]\d{0,2}-[1-9]\d{0,2}')
@@ -62,6 +62,23 @@ def number_from_id(task_id):
     return f'{int(suffix[1]):02}' if suffix else ''
 
 
+def capture_time(day, directory):
+    capture = CAPTURE.fullmatch(directory or '')
+    if capture:
+        try:
+            return datetime.strptime(f'{day} {capture["time"]}', '%Y-%m-%d %H-%M-%S-%f').isoformat(timespec='microseconds')
+        except ValueError:
+            pass
+    return ''
+
+
+def color_name(value):
+    label = str(value).strip()
+    if len(label) > 24 or any(not c.isprintable() for c in label) or label == '__custom__':
+        raise ValueError('颜色名称最多 24 个可显示字符')
+    return label
+
+
 def source_record(day, directory, doc, unreadable=False):
     capture = CAPTURE.fullmatch(directory)
     task = doc.get('task') or {}
@@ -71,11 +88,6 @@ def source_record(day, directory, doc, unreadable=False):
         try:
             start = timestamp(doc.get('started_at') or pick['started_at'])
         except (TypeError, ValueError):
-            pass
-    if not start and capture:
-        try:
-            start = datetime.strptime(f'{day} {capture["time"]}', '%Y-%m-%d %H-%M-%S-%f').isoformat()
-        except ValueError:
             pass
     pick_slot, place_slot = (task.get(f'{name}_slot') or {} for name in ('pick', 'place'))
     source_warnings = []
@@ -98,6 +110,7 @@ def source_record(day, directory, doc, unreadable=False):
 
 
 SCHEMA = '''
+CREATE TABLE IF NOT EXISTS box_colors (name TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS phases (
  id INTEGER PRIMARY KEY, day TEXT NOT NULL, name TEXT NOT NULL, pick_method TEXT NOT NULL,
  place_method TEXT NOT NULL, conditions TEXT NOT NULL, started TEXT NOT NULL
@@ -128,6 +141,37 @@ CREATE TABLE IF NOT EXISTS evidence (
  file TEXT NOT NULL, kind TEXT NOT NULL, remote_key TEXT, UNIQUE(record_id, remote_key)
 );
 '''
+
+
+def lower_color_hint(history, row):
+    slot = row['place_slot']
+    if not SLOT.fullmatch(slot):
+        return {}
+    r, c, layer = slot.split('-')
+    if layer == '1':
+        return {'status':'not_applicable'}
+    prefix = f'{r}-{c}-'
+    below = int(layer)-1
+    for previous in reversed(history):
+        if (previous['phase_id'] != row['phase_id'] or not SLOT.fullmatch(previous['place_slot'])
+            or not previous['place_slot'].startswith(prefix)):
+            continue
+        if any(row.get(key) and previous.get(key) and row[key] != previous[key]
+               for key in ('job_id','robot_pallet','robot_station')):
+            continue
+        prior_layer = int(previous['place_slot'].rsplit('-',1)[1])
+        if prior_layer < below:
+            break
+        if prior_layer != below:
+            continue
+        if (previous['outcome'] != '待确认' and previous['quality']=='到位' and
+            previous['pick_status']!='失败' and previous['place_status']!='未执行' and
+            previous['color'] not in ('','未知')):
+            return {'status':'inferred','color':previous['color'],'seq':previous['seq'],
+                    'task':previous['task_number'],'slot':previous['place_slot']}
+        # A newer attempt at this slot leaves prior occupancy uncertain.
+        break
+    return {}
 
 
 class Store:
@@ -212,14 +256,12 @@ class Store:
                     partial = {k: v for k, v in fields.items() if k not in {'source', 'task_number', 'pick_slot', 'place_slot'}}
                     if not existing['edited']:
                         partial.update({k: fields[k] for k in ('task_number', 'pick_slot', 'place_slot')})
-                        if fields['source_time'].startswith(day + 'T'):
-                            partial['occurred'] = fields['source_time']
+                        if captured := capture_time(day,fields['source']):
+                            partial['occurred'] = captured
                     self._update(conn, existing['id'], partial)
                     updated += 1
                 else:
-                    occurred = fields['source_time'] or day + 'T00:00:00'
-                    if occurred[:10] != day:
-                        occurred = day + 'T' + occurred.split('T')[-1]
+                    occurred = capture_time(day,fields['source']) or day + 'T00:00:00'
                     self._insert(conn, day, occurred, **fields)
                     added += 1
         return {'added': added, 'refreshed': updated}
@@ -234,27 +276,21 @@ class Store:
         if occurred[:10] != day:
             raise ValueError('测试时间须属于所选日期')
         fields = {key: str(payload.get(key, '')).strip() for key in (
-            'task_number', 'pick_slot', 'place_slot', 'pallet', 'actual_slot', 'occupancy', 'pick_method', 'place_method',
-            'color', 'lower_color', 'outcome', 'quality', 'issue', 'direction', 'description', 'notes', 'incident')}
-        for k in ('pick_slot', 'place_slot', 'actual_slot'):
+            'task_number', 'pick_slot', 'place_slot', 'pick_method', 'place_method',
+            'color', 'lower_color', 'outcome', 'quality', 'issue', 'direction', 'description', 'notes')}
+        for k in ('pick_slot', 'place_slot'):
             if fields[k] and not SLOT.fullmatch(fields[k]):
                 raise ValueError('格位使用行-列-层，例如 1-2-3')
         if fields['outcome'] not in OUTCOMES or fields['quality'] not in QUALITY:
             raise ValueError('请选择现场结果和到位判定')
-        if fields['color'] not in COLORS or fields['lower_color'] not in ('', *COLORS):
-            raise ValueError('无效箱色')
-        if fields['occupancy'] not in ('', '已就位', '空', '未知'):
-            raise ValueError('无效的箱位占用状态')
+        fields['color'] = color_name(fields['color']) or '未知'
+        fields['lower_color'] = color_name(fields['lower_color'])
         if fields['outcome'] == '放置成功' and fields['quality'] != '到位':
             raise ValueError('放置成功对应现场判定到位')
         if fields['outcome'] == '放置失败' and fields['quality'] not in ('未到位', '未放置'):
             raise ValueError('放置失败请选择未到位或未放置')
         if fields['issue'] in ('放偏', '放错格') and fields['outcome'] != '待确认' and fields['quality'] != '未到位':
             raise ValueError('放偏或放错格对应现场未到位')
-        if fields['quality'] == '到位' and fields['actual_slot'] and fields['actual_slot'] != fields['place_slot']:
-            raise ValueError('到位记录的实际格位须等于目标格位')
-        if fields['occupancy'] == '已就位' and fields['quality'] != '到位' and not fields['actual_slot']:
-            raise ValueError('只有明确实际箱位后才能确认占用')
         if fields['outcome'] not in ('待确认', '异常') and not all(fields[k] for k in ('pick_slot', 'place_slot')):
             raise ValueError('请填写取箱、放箱位置')
         fields = {k: v[:4000] if k in ('description', 'notes') else v[:100] for k, v in fields.items()}
@@ -266,6 +302,8 @@ class Store:
                 if not phase:
                     raise ValueError('无效的阶段')
                 fields['phase_id'] = phase['id']
+            conn.executemany('INSERT OR IGNORE INTO box_colors(name) VALUES (?)',
+                             ((name,) for name in (fields['color'], fields['lower_color']) if name and name not in COLORS))
             if rid is None:
                 # The occurrence time is passed separately so offline records get the correct defaults.
                 fields.pop('occurred')
@@ -275,7 +313,7 @@ class Store:
             self._update(conn, rid, fields)
             return rid
 
-    def rows(self, day):
+    def rows(self, day, infer=True):
         day = day_string(day)
         with self.connect() as conn:
             rows = [dict(x) for x in conn.execute('''SELECT r.*, p.name phase, p.conditions
@@ -286,15 +324,38 @@ class Store:
                 images[item['record_id']].append(dict(item))
         for row in rows:
             row['evidence'] = images[row['id']]
-            row['effective_pallet'] = row['pallet'] or '/'.join(filter(None, (row['robot_pallet'], row['robot_station'])))
-            if row['lower_color']:
-                row['lower_report'] = row['lower_color']
-            elif SLOT.fullmatch(row['place_slot']) and row['place_slot'].endswith('-1'):
-                row['lower_report'] = '不适用'
-            else:
-                row['lower_report'] = '未记录'
+            row['occurred'] = capture_time(day,row['source']) or row['occurred']
+            for legacy in ('pallet','actual_slot','occupancy','incident'):
+                del row[legacy]
             del row['round_id']
+        rows.sort(key=lambda row:(row['occurred'],row['seq']))
+        if infer:
+            history = defaultdict(list)
+            for row in rows:
+                column = (row['phase_id'],row['place_slot'].rsplit('-',1)[0])
+                earlier = history[column]
+                hint = lower_color_hint(earlier,row)
+                row['lower_hint'] = hint
+                row['lower_report'] = ('不适用' if hint.get('status')=='not_applicable'
+                                       else row['lower_color'] or hint.get('color','未记录'))
+                earlier.append(row)
         return rows
+
+    def preview_lower(self, day, payload):
+        rows = self.rows(day,infer=False)
+        rid = int(payload.get('id') or 0)
+        saved = next((row for row in rows if row['id']==rid),{})
+        target = {**saved,'place_slot':str(payload['place_slot']), 'phase_id':int(payload['phase_id'])}
+        occurred = saved['occurred'] if saved.get('source') else timestamp(payload['occurred'])
+        if occurred[:10] != day:
+            return {}
+        position = (occurred,saved.get('seq',float('inf')))
+        return lower_color_hint([row for row in rows if row['id']!=rid and (row['occurred'],row['seq'])<position],target)
+
+    def colors(self):
+        with self.connect() as conn:
+            prior = {row[0] for row in conn.execute("SELECT name FROM box_colors UNION SELECT color FROM records UNION SELECT lower_color FROM records") if row[0]}
+        return [*COLORS,*sorted(prior.difference(COLORS))]
 
     def link(self, day, manual_id, auto_id):
         with self.connect(write=True) as conn:
@@ -359,7 +420,6 @@ def metrics(rows):
             '抓取失败': sum(r['pick_status']=='失败' for r in rows), '已放置': ok+bad,
             '到位': ok, '未到位': bad, '未放置': sum(r['quality']=='未放置' for r in confirmed),
             '执行异常': sum(execution_anomaly(r) for r in rows), '放置错误': sum(is_error(r) for r in rows),
-            '合并问题数': len({r['incident'] or f"记录 {r['id']}" for r in rows if is_error(r)}),
             '到位率': f'{ok}/{ok+bad} · {ok/(ok+bad):.2%}' if ok+bad else '0/0 · —'}
 
 

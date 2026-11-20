@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import string
+import stat
+import subprocess
+import sys
 import json
 import mimetypes
 import os
+import re
 import secrets
 import threading
 import webbrowser
@@ -13,28 +18,112 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
-from model import (COLORS, DIRECTIONS, FILTERS, ISSUES, MODES, OUTCOMES, PICK_METHODS, PLACE_METHODS, QUALITY,
-                   ROBOT_HOST, Store, candidates, day_string, filtered, metrics, now, summaries, templates)
+from connections import ConnectionSettings, Endpoint
+from model import (DIRECTIONS, FILTERS, ISSUES, MODES, OUTCOMES, PICK_METHODS, PLACE_METHODS, QUALITY,
+                   Store, candidates, capture_time, day_string, filtered, is_error, metrics, now, summaries, templates)
 from reports import BASE_MIME, build_export
 from robot_data import Jobs, LocalSource, RecordSync, download, fetch_photos, robot, robot_snapshot, save_image, yellow_hint, zip_download
 
 STATIC = Path(__file__).resolve().parent / 'static'
 
 
+def valid_day(value):
+    try:
+        return day_string(value)
+    except ValueError:
+        return ''
+
+
+def within_time(row, start, end):
+    minute = row['occurred'][11:16]
+    return (not start or minute >= start) and (not end or minute <= end)
+
+
+def remote_rows(source, day, rows):
+    dates = sorted((item.name for item in source.list(()) if stat.S_ISDIR(item.mode) and valid_day(item.name)), reverse=True)
+    if day not in dates:
+        return dates, []
+    local = {row['source']:row for row in rows if row['source']}
+    records = []
+    for item in source.list((day,)):
+        captured = capture_time(day,item.name)
+        if not stat.S_ISDIR(item.mode) or not captured:
+            continue
+        name = item.name
+        slots = name.split('_',1)[1].split('_to_')
+        row = local.get(name,{})
+        records.append({'source':name,'occurred':captured,'pick_slot':slots[0],'place_slot':slots[1],
+                        'seq':row.get('seq'),'task_number':row.get('task_number',''),
+                        'outcome':row.get('outcome','未同步'),'error':bool(row and is_error(row))})
+    return dates, sorted(records,key=lambda row:row['occurred'],reverse=True)
+
+
+def directory_listing(value):
+    if value == 'drives' and os.name == 'nt':
+        return {'path':'','parent':None,'folders':[{'name':f'{letter}:','path':f'{letter}:\\'} for letter in string.ascii_uppercase
+                                                  if Path(f'{letter}:\\').is_dir()]}
+    path = Path(value or Path.home()/'Downloads').expanduser()
+    if not path.is_absolute():
+        raise ValueError('请输入本机绝对路径')
+    if not path.is_dir():
+        raise ValueError('找不到该目录，可选现有父目录或直接输入新路径下载')
+    path = path.resolve()
+    with os.scandir(path) as items:
+        folders = sorted(({'name':item.name,'path':item.path} for item in items
+                          if not item.name.startswith('.') and item.is_dir(follow_symlinks=False)),key=lambda item:item['name'].casefold())
+    return {'path':str(path),'parent':str(path.parent) if path.parent != path else 'drives' if os.name == 'nt' else None,
+            'folders':folders}
+
+
+FOLDER_PICKER = """
+import json, sys, tkinter as tk
+from tkinter import filedialog
+root = tk.Tk()
+root.withdraw()
+root.attributes('-topmost', True)
+try:
+    path = filedialog.askdirectory(parent=root, title='选择原始数据保存文件夹', initialdir=sys.argv[1], mustexist=True)
+    print(json.dumps(path))
+finally:
+    root.destroy()
+"""
+
+
+def native_folder(initial):
+    start = Path(initial).expanduser() if initial else Path.home()/'Downloads'
+    if not start.is_absolute() or not start.is_dir():
+        start = Path.home()
+    options = {'creationflags':subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}
+    try:
+        reply = subprocess.run([sys.executable,'-B','-c',FOLDER_PICKER,str(start)],capture_output=True,
+                               timeout=300,check=True,**options)
+        path = json.loads(reply.stdout)
+        return {'path':path or ''}
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {'unavailable':True}
+
+
 class Application:
     def __init__(self, home, replay_root):
-        self.store = Store(home)
+        self.home = home.resolve()
         self.replay = LocalSource(replay_root) if replay_root else None
         self.jobs = Jobs()
-        self.password = None
-        self.sync = RecordSync(self.store, self.sync_source)
+        self.connection = ConnectionSettings(self.home)
+        self.connection_lock = threading.RLock()
+        self.folder_lock = threading.Lock()
         self.csrf = secrets.token_urlsafe(32)
+        self.activate()
 
-    def source(self):
-        return contextlib.nullcontext(self.replay) if self.replay else robot(self.password)
+    def activate(self):
+        endpoint = self.connection.endpoint
+        home = self.home if self.replay or endpoint == Endpoint() else self.home / 'robots' / endpoint.key
+        self.store = Store(home)
+        password = self.connection.password
+        self.sync = RecordSync(self.store, lambda: contextlib.nullcontext(self.replay) if self.replay
+                               else robot_snapshot(password, endpoint))
 
-    def sync_source(self):
-        return contextlib.nullcontext(self.replay) if self.replay else robot_snapshot(self.password)
+    def source(self, endpoint, password):
+        return contextlib.nullcontext(self.replay) if self.replay else robot(password, endpoint)
 
     def get(self, path, query):
         if path == '/api/health':
@@ -44,9 +133,10 @@ class Application:
             periods = self.store.setup(day)
             rows = self.store.rows(day)
             selected = filtered(rows, query)
-            return {'day':day,'now':now(),'robot':ROBOT_HOST,'replay':bool(self.replay),'ssh_configured':self.password is not None,
+            return {'day':day,'now':now(),'robot':self.connection.endpoint.host,'replay':bool(self.replay),'ssh_configured':self.connection.password is not None,
+                    'connection':self.connection.public(), 'profile':self.connection.endpoint.key,
                     'directory':str(Path.home() / 'Downloads'), 'options':{
-                        'colors':COLORS,'picks':PICK_METHODS,'places':PLACE_METHODS,'outcomes': OUTCOMES,'quality':QUALITY,
+                        'colors':self.store.colors(),'picks':PICK_METHODS,'places':PLACE_METHODS,'outcomes': OUTCOMES,'quality':QUALITY,
                         'issues':ISSUES,'directions':DIRECTIONS,'modes':MODES,'tasks':templates()}, **periods,
                     'all_totals':metrics(rows),'stats':metrics(selected),'groups':summaries(selected),'rows':selected,
                     'methods':{k:sorted({r[k] for r in rows if r[k]} | {p[k] for p in periods['phases']})
@@ -63,10 +153,50 @@ class Application:
         raise FileNotFoundError
 
     def post(self, path, payload):
+        if path == '/api/download-catalog':
+            day = day_string(payload['day'])
+            with self.connection_lock:
+                store, endpoint, password = self.store, self.connection.endpoint, self.connection.password
+            if not self.replay and password is None:
+                raise ValueError('请先在右上角设置机器人连接')
+            rows = store.rows(day)
+            try:
+                with self.source(endpoint,password) as source:
+                    dates, records = remote_rows(source,day,rows)
+            except (OSError, EOFError) as error:
+                raise ValueError(f'读取机器人目录失败：{error}') from error
+            return {'dates':dates,'records':records,'profile':endpoint.key,'day':day,
+                    'unlinked_errors':sum(is_error(row) and not row['source'] for row in rows),
+                    'waiting':sum(r['outcome']=='待确认' for r in rows)}
+        if path == '/api/download-native-folder':
+            if not self.folder_lock.acquire(blocking=False):
+                raise ValueError('已有文件夹选择窗口打开')
+            try:
+                return native_folder(payload.get('path'))
+            finally:
+                self.folder_lock.release()
+        if path == '/api/download-folders':
+            return directory_listing(payload.get('path'))
+        if path == '/api/scan':
+            with self.connection_lock:
+                if not self.replay and self.connection.password is None:
+                    return {'ok':False,'message':'请先通过右上角设置机器人连接'}
+                sync = self.sync
+            return sync.refresh(day_string(payload['day']), manual=bool(payload.get('manual')))
+        with self.connection_lock:
+            return self.handle_post(path, payload)
+
+    def handle_post(self, path, payload):
         if path == '/api/connection':
-            self.password = None if payload.get('disconnect') else str(payload.get('password',''))
+            if self.replay:
+                raise ValueError('回放模式不使用机器人连接')
+            if payload.get('disconnect'):
+                self.connection.disconnect()
+            else:
+                self.connection.configure(payload)
             self.sync.reset()
-            return {'connected':self.password is not None,'replay':bool(self.replay)}
+            self.activate()
+            return {'connected':self.connection.password is not None}
         if path == '/api/retry-download':
             return self.jobs.retry_download(payload.get('job',''))
         if path == '/api/zip-raw':
@@ -75,8 +205,10 @@ class Application:
                 raise ValueError('请先完成原始下载')
             return self.jobs.submit('打包原始数据',lambda p:zip_download(previous['path'],p))
         day = day_string(payload['day'])
-        if path == '/api/scan':
-            return self.sync.refresh(day, manual=bool(payload.get('manual')))
+        if payload.get('profile') and payload['profile'] != self.connection.endpoint.key:
+            raise ValueError('机器人连接已切换，请刷新页面后再操作')
+        if path == '/api/lower-color':
+            return self.store.preview_lower(day,payload)
         if path == '/api/period':
             self.store.add_phase(day,payload)
             return {'saved':True}
@@ -89,32 +221,53 @@ class Application:
             row = self.get(f"/api/record/{int(payload['id'])}",{'day':day})['record']
             if not row['source']:
                 raise ValueError('该记录尚未关联机器人目录')
-            return self.jobs.submit('读取机器人照片',lambda p:self.fetch(row,p),{'day':day,'record':row['id']})
+            store, endpoint, password = self.store, self.connection.endpoint, self.connection.password
+            return self.jobs.submit('读取机器人照片',lambda p:self.fetch(store,endpoint,password,row,p),
+                                    {'day':day,'record':row['id'],'profile':endpoint.key})
         if path == '/api/download':
             query = {k:str(payload.get('filters',{}).get(k,'')) for k in FILTERS if payload.get('filters',{}).get(k)}
             destination = str(payload.get('destination','')).strip().strip('"')
             if not destination or not Path(destination).expanduser().is_absolute():
                 raise ValueError('请输入本机保存目录的绝对路径')
             scope = payload['scope']
-            if scope not in ('all','filtered'):
+            if scope not in ('all','filtered','selected'):
                 raise ValueError('无效下载范围')
             rows = self.store.rows(day)
             selected = None if scope=='all' else filtered(rows,query)
+            if scope == 'selected':
+                names = payload.get('sources')
+                if not isinstance(names,list) or not names or len(names)>10000 or any(not isinstance(name,str) or not capture_time(day,name) for name in names):
+                    raise ValueError('请选择有效的机器人执行目录')
+                indexed = {row['source']:row for row in rows if row['source']}
+                selected = [indexed.get(name) or {'id':0,'source':name,'occurred':capture_time(day,name),
+                            'seq':'','task_number':'','outcome':'未同步','quality':'','evidence':[]} for name in sorted(set(names))]
+            if scope == 'filtered':
+                start, end = str(payload.get('start','')), str(payload.get('end',''))
+                if any(value and not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d',value) for value in (start,end)) or (start and end and start>end):
+                    raise ValueError('请选择有效的时间范围，开始时间不能晚于结束时间')
+                selected = [row for row in selected if within_time(row,start,end)]
+                if not selected:
+                    raise ValueError('这个范围内没有可下载的记录')
             params = {'day':day,'destination':destination,'scope':scope,'filters':query}
-            return self.jobs.submit('下载原始数据',lambda p:self.fetch_raw(day,destination,selected,rows,query,p),params)
+            store, endpoint, password = self.store, self.connection.endpoint, self.connection.password
+            if not self.replay and password is None and (selected is None or any(r['source'] for r in selected)):
+                raise ValueError('请先在右上角设置机器人连接')
+            return self.jobs.submit('下载原始数据',lambda p:self.fetch_raw(store,endpoint,password,day,destination,selected,rows,query,p),params)
         raise FileNotFoundError
 
-    def fetch(self, row, progress):
+    def fetch(self, store, endpoint, password, row, progress):
         progress(stage='读取头摄彩色照片')
-        with self.source() as source:
-            count = fetch_photos(source,self.store,row)
+        with self.source(endpoint,password) as source:
+            count = fetch_photos(source,store,row)
         return {'stage':'照片读取完成','message':f'找到 {count} 张可读照片' if count else '此记录没有可读的头摄照片'}
 
-    def fetch_raw(self, day, destination, selected, rows, query, progress):
+    def fetch_raw(self, store, endpoint, password, day, destination, selected, rows, query, progress):
         if selected is not None and not any(r['source'] for r in selected):
-            return download(None,self.store,day,destination,selected,rows,query,progress)
-        with self.source() as source:
-            return download(source,self.store,day,destination,selected,rows,query,progress)
+            return download(None,store,day,destination,selected,rows,query,progress,
+                            namespace=endpoint.key if endpoint != Endpoint() else '')
+        with self.source(endpoint,password) as source:
+            return download(source,store,day,destination,selected,rows,query,progress,
+                            namespace=endpoint.key if endpoint != Endpoint() else '')
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -132,7 +285,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Cache-Control','no-store')
         self.send_header('X-Content-Type-Options','nosniff')
         self.send_header('Referrer-Policy','no-referrer')
-        self.send_header('Content-Security-Policy',"default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        self.send_header('Content-Security-Policy',"default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         if filename:
             self.send_header('Content-Disposition',f"attachment; filename*=UTF-8''{quote(filename)}")
         self.end_headers()
@@ -159,7 +312,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('请求大小超出限制')
                 body = self.rfile.read(size)
                 if path == '/api/upload':
-                    return self.reply({'id':save_image(app.store,int(query['id']),body,query.get('name','现场照片'),'现场')})
+                    with app.connection_lock:
+                        if query.get('profile') and query['profile'] != app.connection.endpoint.key:
+                            raise ValueError('机器人连接已切换，请刷新页面后再上传')
+                        saved = save_image(app.store,int(query['id']),body,query.get('name','现场照片'),'现场')
+                    return self.reply({'id':saved})
                 return self.reply(app.post(path,json.loads(body)))
             if path == '/':
                 page = (STATIC/'index.html').read_text(encoding='utf-8').replace('REPLACE_CSRF',app.csrf)

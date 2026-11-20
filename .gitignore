@@ -1,2 +1,6 @@
 .venv/
 __pycache__/
+robot_connection.json
+records.sqlite3*
+robots/
+evidence/

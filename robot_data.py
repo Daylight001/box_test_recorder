@@ -24,7 +24,7 @@ from uuid import uuid4
 import paramiko
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from model import CAPTURE, ROBOT_HOST, ROBOT_ROOT, ROBOT_USER, csv_data, day_string, now, source_record
+from model import CAPTURE, ROBOT_HOST, ROBOT_ROOT, ROBOT_USER, capture_time, csv_data, day_string, now, source_record
 
 
 @dataclass(frozen=True)
@@ -60,8 +60,9 @@ def component(name):
 
 
 class SftpSource:
-    def __init__(self, client):
+    def __init__(self, client, root=ROBOT_ROOT):
         self.client = client
+        self.root = root
 
     def list(self, parts):
         return [remote_attr(x.filename, x) for x in self.client.listdir_attr(self.path(parts))]
@@ -72,9 +73,8 @@ class SftpSource:
     def open(self, parts):
         return self.client.open(self.path(parts), 'rb', bufsize=262144)
 
-    @staticmethod
-    def path(parts):
-        return str(PurePosixPath(ROBOT_ROOT, *(component(p) for p in parts)))
+    def path(self, parts):
+        return str(PurePosixPath(self.root, *(component(p) for p in parts)))
 
 
 def disk_path(path):
@@ -116,23 +116,24 @@ class LocalSource:
 
 
 @contextmanager
-def ssh_client(password):
+def ssh_client(password, endpoint=None):
     with paramiko.SSHClient() as client:
         known = Path.home() / '.ssh' / 'known_hosts'
         if not known.is_file():
             raise ValueError('本机没有 SSH known_hosts，请按公司流程核对并登记机器人主机密钥')
         client.load_system_host_keys(str(known))
         client.set_missing_host_key_policy(paramiko.RejectPolicy())
-        client.connect(ROBOT_HOST, username=ROBOT_USER, password=password or None, look_for_keys=not password,
+        client.connect(endpoint.host if endpoint else ROBOT_HOST, port=endpoint.port if endpoint else 22,
+                       username=endpoint.user if endpoint else ROBOT_USER, password=password or None, look_for_keys=not password,
                        allow_agent=not password, timeout=8, auth_timeout=8, banner_timeout=8, channel_timeout=12)
         yield client
 
 
 @contextmanager
-def robot(password):
-    with ssh_client(password) as client, client.open_sftp() as sftp:
+def robot(password, endpoint=None):
+    with ssh_client(password, endpoint) as client, client.open_sftp() as sftp:
         sftp.get_channel().settimeout(18)
-        yield SftpSource(sftp)
+        yield SftpSource(sftp, endpoint.root if endpoint else ROBOT_ROOT)
 
 
 REMOTE_SNAPSHOT = r"""
@@ -162,6 +163,8 @@ for line in sys.stdin:
         if day != previous_date:
             cache.clear()
             previous_date = day
+        if not os.path.isdir(root):
+            raise ValueError('执行记录父目录不存在或无法读取')
         base = os.path.join(root,day)
         rows = {}
         if os.path.isdir(base) and not os.path.islink(base):
@@ -214,12 +217,12 @@ class RobotSnapshot:
 
 
 @contextmanager
-def robot_snapshot(password):
-    with ssh_client(password) as client:
+def robot_snapshot(password, endpoint=None):
+    with ssh_client(password, endpoint) as client:
         with client.get_transport().open_session(timeout=5) as channel:
             channel.settimeout(5)
             channel.set_combine_stderr(True)
-            channel.exec_command(shlex.join(['python3','-u','-c',REMOTE_SNAPSHOT,ROBOT_ROOT]))
+            channel.exec_command(shlex.join(['python3','-u','-c',REMOTE_SNAPSHOT,endpoint.root if endpoint else ROBOT_ROOT]))
             reader = RobotSnapshot(channel)
             try:
                 yield reader
@@ -240,7 +243,7 @@ def read_limited(source, parts, limit):
 
 def scan(source, day, progress=lambda **_: None):
     day_string(day)
-    tasks = sorted((e.name for e in source.list((day,)) if stat.S_ISDIR(e.mode) and CAPTURE.fullmatch(e.name)))
+    tasks = sorted((e.name for e in source.list((day,)) if stat.S_ISDIR(e.mode) and capture_time(day, e.name)))
     records = []
     progress(total=len(tasks), stage='读取 task.json')
     for index, name in enumerate(tasks, 1):
@@ -312,6 +315,8 @@ class RecordSync:
         documents = self.source.snapshot(day)
         sources = {}
         for name, document in sorted(documents.items()):
+            if not capture_time(day, name):
+                continue
             prior = self.cache.get(name)
             if document is None and prior and prior[2]['source_ready']:
                 sources[name] = prior
@@ -326,7 +331,7 @@ class RecordSync:
     def status(self, names, result, changed):
         if changed:
             self.revision += 1
-        latest = self.cache[max(names)][2]['source_time'] if names else ''
+        latest = capture_time(self.day, max(names)) if names else ''
         return {'ok':True, 'checked_at':now(), 'latest':latest, 'found':len(names), 'revision':self.revision, **result}
 
     def poll_files(self, day):
@@ -334,7 +339,7 @@ class RecordSync:
             listed = self.source.list((day,))
         except FileNotFoundError:
             listed = []
-        entries = sorted((e for e in listed if stat.S_ISDIR(e.mode) and CAPTURE.fullmatch(e.name)), key=lambda e: e.name)
+        entries = sorted((e for e in listed if stat.S_ISDIR(e.mode) and capture_time(day, e.name)), key=lambda e: e.name)
         names = {e.name for e in entries}
         self.cache = {key: value for key, value in self.cache.items() if key in names}
         hot = {e.name for e in entries[-3:]}
@@ -486,7 +491,7 @@ def fetch_photos(source, store, row):
             path = PurePosixPath(raw_path)
             if path.is_absolute():
                 try:
-                    path = path.relative_to(PurePosixPath(ROBOT_ROOT, *base))
+                    path = path.relative_to(PurePosixPath(source.root if isinstance(source, SftpSource) else ROBOT_ROOT, *base))
                 except ValueError:
                     continue
             if path.parts[:2] == ('raw', stage) and all(x not in ('..', '.') for x in path.parts):
@@ -617,7 +622,8 @@ def transfer(source, parts, entry, target, work, journal):
     return '已下载', '', downloaded
 
 
-def archive_name(day, rows, query):
+def archive_name(day, rows, query, namespace=''):
+    day = f'{day}_{namespace[:12]}' if namespace else day
     if rows is None:
         return f'execution_records_{day}_全部'
     identity = json.dumps({'filters': query, 'selection': sorted((r['id'], r['source'] or '') for r in rows)},
@@ -625,7 +631,7 @@ def archive_name(day, rows, query):
     return f'execution_records_{day}_筛选_{hashlib.sha256(identity.encode()).hexdigest()[:12]}'
 
 
-def download(source, store, day, target_parent, rows, all_rows, query, progress):
+def download(source, store, day, target_parent, rows, all_rows, query, progress, namespace=''):
     day_string(day)
     parent = Path(target_parent).expanduser()
     if not parent.is_absolute():
@@ -634,7 +640,7 @@ def download(source, store, day, target_parent, rows, all_rows, query, progress)
     if isinstance(source, LocalSource) and disk_path(parent.resolve()).is_relative_to(source.root / day):
         raise ValueError('保存目录不能位于正在回放的日期目录内')
     parent.mkdir(parents=True, exist_ok=True)
-    root = inside(parent.resolve(), (archive_name(day, rows, query),))
+    root = inside(parent.resolve(), (archive_name(day, rows, query, namespace),))
     root.mkdir(exist_ok=True)
     work = inside(root, ('.下载状态',))
     work.mkdir(exist_ok=True)

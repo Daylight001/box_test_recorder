@@ -1,0 +1,127 @@
+from __future__ import annotations
+
+import base64
+import ctypes
+import hashlib
+import json
+import os
+import re
+from ctypes import wintypes
+from dataclasses import asdict, dataclass
+from pathlib import PurePosixPath
+
+from model import ROBOT_HOST, ROBOT_ROOT, ROBOT_USER
+from robot_data import atomic_write
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    host: str = ROBOT_HOST
+    user: str = ROBOT_USER
+    root: str = ROBOT_ROOT
+    port: int = 22
+
+    @classmethod
+    def parse(cls, payload):
+        host = str(payload['host']).strip().strip('[]').lower()
+        user = str(payload['user']).strip()
+        raw_root = str(payload['root']).strip()
+        root = PurePosixPath(raw_root)
+        port = int(payload.get('port', 22))
+        if not re.fullmatch(r'[a-z0-9][a-z0-9.:-]{0,252}|:[a-f0-9:]+', host):
+            raise ValueError('请输入机器人 IP 或主机名')
+        if not re.fullmatch(r'[A-Za-z0-9_.@-]{1,80}', user):
+            raise ValueError('请输入有效的 SSH 账号')
+        if not 1 <= port <= 65535:
+            raise ValueError('SSH 端口须在 1–65535 之间')
+        if root.anchor != '/' or root == PurePosixPath('/') or '..' in root.parts or len(raw_root)>1500 or any(ord(c)<32 for c in raw_root):
+            raise ValueError('请输入 Linux 上执行记录父目录的绝对路径，例如 /data/execution_records')
+        return cls(host, user, str(root), port)
+
+    @property
+    def key(self):
+        return hashlib.sha256(json.dumps(asdict(self), sort_keys=True).encode()).hexdigest()[:24]
+
+
+SUPPORTED_PASSWORD_STORAGE = os.name == 'nt'
+
+
+def protect(data, decrypt=False):
+    if not SUPPORTED_PASSWORD_STORAGE:
+        raise ValueError('当前系统暂不支持在本机记住密码，可使用 SSH 密钥或每次输入')
+
+    class Blob(ctypes.Structure):
+        _fields_ = [('size', wintypes.DWORD), ('pointer', ctypes.POINTER(ctypes.c_char))]
+
+    buffer = ctypes.create_string_buffer(data)
+    incoming = Blob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char)))
+    outgoing = Blob()
+    crypto = ctypes.WinDLL('crypt32', use_last_error=True)
+    # DPAPI's default user scope binds saved passwords to the current Windows user.
+    function = crypto.CryptUnprotectData if decrypt else crypto.CryptProtectData
+    function.argtypes = [ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                         ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(Blob)]
+    function.restype = wintypes.BOOL
+    if not function(ctypes.byref(incoming), None, None, None, None, 1, ctypes.byref(outgoing)):
+        raise ValueError('当前 Windows 用户无法读取或保存密码，请重新输入')
+    try:
+        return ctypes.string_at(outgoing.pointer, outgoing.size)
+    finally:
+        release = ctypes.WinDLL('kernel32').LocalFree
+        release.argtypes = [ctypes.c_void_p]
+        release.restype = ctypes.c_void_p
+        release(outgoing.pointer)
+
+
+class ConnectionSettings:
+    def __init__(self, home):
+        self.path = home / 'robot_connection.json'
+        self.endpoint = Endpoint()
+        self.saved = {}
+        self.password = None
+        self.warning = ''
+        try:
+            payload = json.loads(self.path.read_text(encoding='utf-8'))
+            self.endpoint = Endpoint.parse(payload['endpoint'])
+            self.saved = payload.get('passwords', {})
+            self.password = self.remembered(self.endpoint)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            self.warning = '本机保存的连接设置或密码无法读取，请重新保存连接。'
+
+    def remembered(self, endpoint):
+        encoded = self.saved.get(endpoint.key)
+        return protect(base64.b64decode(encoded, validate=True), decrypt=True).decode() if encoded else None
+
+    def configure(self, payload):
+        endpoint = Endpoint.parse(payload)
+        supplied = str(payload.get('password', ''))
+        remember = bool(payload.get('remember'))
+        saved = dict(self.saved)
+        if supplied:
+            password = supplied
+        elif remember:
+            password = self.remembered(endpoint) or (self.password if endpoint == self.endpoint else '')
+        else:
+            password = ''
+        if remember and password:
+            saved[endpoint.key] = base64.b64encode(protect(password.encode())).decode()
+        else:
+            saved.pop(endpoint.key, None)
+        self.write(endpoint, saved)
+        self.endpoint, self.saved, self.password = endpoint, saved, password or ''
+        self.warning = ''
+
+    def write(self, endpoint, saved):
+        atomic_write(self.path, json.dumps({'endpoint': asdict(endpoint), 'passwords': saved}, ensure_ascii=False).encode())
+
+    def disconnect(self):
+        saved = dict(self.saved)
+        saved.pop(self.endpoint.key, None)
+        self.write(self.endpoint, saved)
+        self.saved, self.password = saved, None
+
+    def public(self):
+        return {**asdict(self.endpoint), 'can_remember': SUPPORTED_PASSWORD_STORAGE,
+                'remembered': self.endpoint.key in self.saved, 'warning': self.warning}
