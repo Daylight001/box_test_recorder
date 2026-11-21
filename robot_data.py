@@ -511,12 +511,13 @@ def fetch_photos(source, store, row):
     return count
 
 
-def yellow_hint(store, row):
-    for kind in ('place', 'pick'):
-        frames = [x for x in row['evidence'] if x['kind'] == kind][:2]
-        if len(frames) < 2:
-            continue
-        yellow = []
+def photo_color_hint(store, row):
+    labels = {'pick': '抓取照片', 'place': '放置感知照片'}
+    readable = 0
+    guesses = {}
+    for kind, label in labels.items():
+        frames = [item for item in row['evidence'] if item['kind'] == kind]
+        scores = []
         for frame in frames:
             try:
                 with Image.open(store.images / frame['file']) as image:
@@ -524,13 +525,35 @@ def yellow_hint(store, row):
                     w, h = image.size
                     sample = image.crop((int(w*.35), int(h*.30), int(w*.65), int(h*.70))).resize((64, 64)).convert('HSV')
                     pixels = sample.get_flattened_data() if hasattr(sample, 'get_flattened_data') else sample.getdata()
-                    yellow.append(sum(24 <= hue <= 49 and saturation >= 51 and value >= 39
-                                      for hue, saturation, value in pixels) / 4096)
+                    counts = Counter()
+                    for hue, saturation, value in pixels:
+                        if 24 <= hue <= 49 and saturation >= 51 and value >= 39:
+                            counts['黄色'] += 1
+                        elif 135 <= hue <= 177 and saturation >= 100 and value >= 54:
+                            counts['蓝色'] += 1
+                    scores.append(counts)
             except (OSError, ValueError):
+                continue
+            if len(scores) == 2:
                 break
-        if len(yellow) == 2 and min(yellow) >= .85:
-            return '两张同阶段照片中心均有明显黄色，请确认当前搬运箱体'
-    return ''
+        readable = max(readable, len(scores))
+        if len(scores) != 2:
+            continue
+        # Place frames can contain blue fixtures or the box underneath.
+        allowed = ('黄色', '蓝色') if kind == 'pick' else ('黄色',)
+        for color in allowed:
+            if all(score[color] >= 0.85 * 64 * 64 for score in scores):
+                guesses[kind] = (color, label)
+    if len({color for color, _ in guesses.values()}) > 1:
+        return {'message':'抓取和放置照片的颜色提示不一致，请人工确认。'}
+    if guesses:
+        color, label = next(iter(guesses.values()))
+        return {'color':color, 'message':f'两张{label}中心颜色一致，请确认当前搬运箱体。'}
+    if readable == 2:
+        return {'message':'照片已读取，无法可靠判断箱色，请人工选择。'}
+    if any(item['kind'] in labels for item in row['evidence']):
+        return {'message':'同一阶段暂无两张可读照片，暂不提示箱色。'}
+    return {}
 
 
 def atomic_write(path, data):

@@ -22,7 +22,7 @@ from connections import ConnectionSettings, Endpoint
 from model import (DIRECTIONS, FILTERS, ISSUES, MODES, OUTCOMES, PICK_METHODS, PLACE_METHODS, QUALITY,
                    Store, candidates, capture_time, day_string, filtered, is_error, metrics, now, summaries, templates)
 from reports import BASE_MIME, build_export
-from robot_data import Jobs, LocalSource, RecordSync, download, fetch_photos, robot, robot_snapshot, save_image, yellow_hint, zip_download
+from robot_data import Jobs, LocalSource, RecordSync, download, fetch_photos, robot, robot_snapshot, save_image, photo_color_hint, zip_download
 
 STATIC = Path(__file__).resolve().parent / 'static'
 
@@ -148,7 +148,7 @@ class Application:
             row = next((x for x in rows if x['id']==rid),None)
             if row is None:
                 raise ValueError('找不到该记录')
-            return {'record':row,'yellow':yellow_hint(self.store,row),
+            return {'record':row,'color_hint':photo_color_hint(self.store,row),
                     'candidates':candidates(rows,row) if not row['source'] else []}
         raise FileNotFoundError
 

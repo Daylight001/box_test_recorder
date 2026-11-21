@@ -16,7 +16,7 @@ from PIL import Image
 
 from model import Store, filtered, metrics, templates
 from reports import build_export
-from robot_data import LocalSource, RecordSync, disk_path, download, save_image, scan, zip_download
+from robot_data import LocalSource, RecordSync, disk_path, download, photo_color_hint, save_image, scan, zip_download
 
 DAY = '2026-11-19'
 TASK5 = '10-00-00-000000_1-2-3_to_1-1-2'
@@ -267,6 +267,23 @@ class Verification(unittest.TestCase):
         self.assertNotIn('password', connection.public())
         application.post('/api/connection', {'host':default.host,'user':default.user,'root':default.root})
         self.assertEqual(application.store.rows(DAY)[0]['id'], manual_id)
+
+    def test_photo_color_hints_are_conservative(self):
+        rid = self.store.save(self.form('10:00:00','05',color='灰色'))
+        def attach(kind, color, index):
+            content = io.BytesIO()
+            Image.new('RGB',(240,160),color).save(content,format='PNG')
+            save_image(self.store,rid,content.getvalue(),'照片',kind,f'{kind}/{index}')
+        def hint():
+            return photo_color_hint(self.store,self.store.rows(DAY)[0])
+        attach('place',(15,50,200),1)
+        attach('place',(15,50,200),2)
+        self.assertNotIn('color',hint())
+        attach('pick',(15,50,200),1)
+        self.assertNotIn('color',hint())
+        attach('pick',(15,50,200),2)
+        self.assertEqual(hint()['color'],'蓝色')
+        self.assertEqual(self.store.rows(DAY)[0]['color'],'灰色')
 
     def test_historical_records(self):
         original=Path(__file__).resolve().parents[2]/'data'/'原始数据'

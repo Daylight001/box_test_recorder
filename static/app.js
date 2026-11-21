@@ -227,7 +227,8 @@ function renderQuick() {
 
 function renderPhotos(payload) {
   $('record-images').innerHTML = (payload.record?.evidence||[]).map(e=>`<figure><a href="/image/${e.id}" target="_blank" rel="noopener"><img src="/image/${e.id}" alt="${html(e.label)}"></a><label><input type="checkbox" data-image="${e.id}" ${selectedPhotos.has(e.id)?'checked':''}> ${html(e.label)}</label></figure>`).join('');
-  $('color-hint').textContent = payload.yellow ? `疑似黄色 · ${payload.yellow}` : '';
+  const hint = payload.color_hint;
+  $('color-hint').textContent = hint?.color ? `疑似${hint.color} · ${hint.message}` : hint?.message || '';
 }
 
 async function openRecord(id) {
