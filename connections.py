@@ -20,6 +20,7 @@ class Endpoint:
     user: str = ROBOT_USER
     root: str = ROBOT_ROOT
     port: int = 22
+    scan_mode: str = 'ssh'
 
     @classmethod
     def parse(cls, payload):
@@ -36,11 +37,16 @@ class Endpoint:
             raise ValueError('SSH 端口须在 1–65535 之间')
         if root.anchor != '/' or root == PurePosixPath('/') or '..' in root.parts or len(raw_root)>1500 or any(ord(c)<32 for c in raw_root):
             raise ValueError('请输入 Linux 上执行记录父目录的绝对路径，例如 /data/execution_records')
-        return cls(host, user, str(root), port)
+        scan_mode = payload.get('scan_mode', 'ssh')
+        if scan_mode not in ('ssh', 'sftp'):
+            raise ValueError('请选择有效的扫描方式')
+        return cls(host, user, str(root), port, scan_mode)
 
     @property
     def key(self):
-        return hashlib.sha256(json.dumps(asdict(self), sort_keys=True).encode()).hexdigest()[:24]
+        address = asdict(self)
+        del address['scan_mode']
+        return hashlib.sha256(json.dumps(address, sort_keys=True).encode()).hexdigest()[:24]
 
 
 SUPPORTED_PASSWORD_STORAGE = os.name == 'nt'
@@ -107,7 +113,7 @@ class ConnectionSettings:
         if supplied:
             password = supplied
         elif remember:
-            password = self.remembered(endpoint) or (self.password if endpoint == self.endpoint else '')
+            password = self.remembered(endpoint) or (self.password if endpoint.key == self.endpoint.key else '')
         else:
             password = ''
         if remember and password:

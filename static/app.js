@@ -10,6 +10,7 @@ let nextPastedPhoto = 1;
 let savingRecord = false;
 const dimensions = ['任务','当前箱色','问题类别','阶段','拆垛方式','码垛方式'];
 let state, current, currentJob, pollId, lastScanOk = false;
+let jobRequestPending = false;
 let syncRequest, syncDay, lastSync, syncRevision;
 const selectedPhotos = new Set();
 
@@ -83,9 +84,9 @@ function render() {
     clearCatalog();
     $('remote-day-options').innerHTML = options([], '选择机器人日期');
   }
-  const [fraction, rate] = state.all_totals['到位率'].split(' · ');
-  $('kpis').innerHTML = `<div class="kpi lead"><span>放置到位率</span><strong>${html(rate)}</strong><small>${html(fraction)} 成功／已判成败</small></div>`
-    + ['总记录','待确认','放置失败','执行异常'].map(key=>
+  const rate = state.all_totals['到位率'].split(' · ')[1];
+  $('kpis').innerHTML = `<div class="kpi lead"><span>放置到位率</span><strong>${html(rate)}</strong><small>成功次数 ÷（成功次数＋失败次数），执行异常和待确认不计入。</small></div>`
+    + ['总记录','待确认','放置成功','放置失败','执行异常'].map(key=>
       `<div class="kpi"><span>${key}</span><strong>${html(state.all_totals[key])}</strong></div>`).join('');
   $('record-count').textContent = `显示 ${state.rows.length} / ${state.all_totals['总记录']} 条`;
   selectOptions($('mode'),opt.modes,'全部');
@@ -162,12 +163,17 @@ function fillEditor(payload={}) {
   lowerHint = row?.lower_hint || {};
   selectOptions(fields('lower_color'),opt.colors,'未记录',row?.lower_color||'');
   selectOptions(fields('outcome'),opt.outcomes,null,row?.outcome||'待确认');
-  selectOptions(fields('quality'),opt.quality,null,row?.quality||'未确认');
-  selectOptions(fields('issue'),[...new Set([...opt.issues,...(row?.outcome==='执行异常' && row.issue ? [row.issue] : [])])],
-    '未选',row?.outcome==='执行异常' ? row.issue : '');
+  const issue = row?.outcome==='执行异常' ? row.issue : '';
+  selectOptions(fields('issue'),[...new Set([...opt.issues,...(issue && issue!=='放偏' ? [issue] : [])])],
+    '未选',issue==='放偏' ? '' : issue);
+  fields('issue').dataset.original = issue==='放偏' ? issue : '';
+  $('legacy-exception-note').hidden = issue!=='放偏';
   const failure = row?.outcome==='放置失败' ? row.issue : '';
-  selectOptions(fields('failure_reason'),opt.failure_reasons,'未选',opt.failure_reasons.includes(failure) ? failure : failure ? '其它' : '');
-  fields('failure_reason').dataset.original = failure || '';
+  const legacyFailure = failure && !opt.failure_reasons.includes(failure) ? failure : '';
+  selectOptions(fields('failure_reason'),opt.failure_reasons,'未选',legacyFailure ? '其他' : failure);
+  fields('failure_reason').dataset.original = legacyFailure;
+  $('legacy-failure-note').hidden = !legacyFailure;
+  $('legacy-failure-note').textContent = legacyFailure ? `原失败原因：${legacyFailure}` : '';
 
   selectOptions(fields('direction'),opt.directions,'未选',row?.direction||'');
   $('pick-methods').innerHTML = options([...new Set([...opt.picks,...state.methods.pick_method])]);
@@ -189,7 +195,10 @@ function fillEditor(payload={}) {
 
 function updateLowerReview() {
   const outcome = fields('outcome').value;
-  $('failure-reason-field').hidden = outcome!=='放置失败';
+  const placementFailed = outcome === '放置失败';
+  $('failure-reason-field').hidden = !placementFailed;
+  $('direction-field').hidden = !placementFailed;
+  fields('direction').disabled = !placementFailed;
   $('exception-type-field').hidden = outcome!=='执行异常';
   const details = ['放置失败','执行异常'].includes(outcome) || Boolean(fields('lower_color').value || fields('description').value);
   $('exception-fields').hidden = !details;
@@ -228,8 +237,28 @@ function updateCustomColor() {
   fields('color_custom').required = enabled;
 }
 
+const outcomeTips = {
+  '待确认': '现场结果还没核实',
+  '放置成功': '箱子已放下，位置符合要求',
+  '放置失败': '箱子已放下，有偏移，位置不符合要求',
+  '执行异常': '抓取失败、手动停止、机器人报错等，导致本次无法正常完成放置',
+};
+
 function renderQuick() {
-  $('quick-results').innerHTML = state.options.outcomes.map(status=>`<button type="button" data-outcome="${status}" class="${fields('outcome').value===status?'selected':''}" aria-pressed="${fields('outcome').value===status}">${status}</button>`).join('');
+  const results = $('quick-results');
+  if (!results.childElementCount) {
+    results.innerHTML = state.options.outcomes.map((status,index)=>`
+      <div class="outcome-choice">
+        <button type="button" data-outcome="${html(status)}" aria-describedby="outcome-tip-${index}">${html(status)}</button>
+        <span class="outcome-tip" id="outcome-tip-${index}" role="tooltip">${html(outcomeTips[status])}</span>
+      </div>`).join('');
+  }
+  const selected = fields('outcome').value;
+  for (const button of results.querySelectorAll('button[data-outcome]')) {
+    const pressed = button.dataset.outcome === selected;
+    button.classList.toggle('selected',pressed);
+    button.setAttribute('aria-pressed',String(pressed));
+  }
 }
 
 function renderPhotos(payload) {
@@ -253,7 +282,7 @@ function bytes(count) { return count>=1048576 ? `${(count/1048576).toFixed(1)} M
 function renderJob() {
   const job = currentJob;
   $('jobbar').hidden = !job;
-  $('photos').disabled = isActive();
+  $('photos').disabled = isActive() || jobRequestPending;
   updateDownloadButton();
   if (!job) return;
   $('jobbar').classList.toggle('failed',['failed','partial'].includes(job.state));
@@ -261,31 +290,63 @@ function renderJob() {
   progress.hidden = !isActive();
   if (job.total > 0) { progress.max=job.total; progress.value=job.done || 0; }
   else progress.removeAttribute('value');
-  $('job-name').textContent = job.name;
-  $('job-detail').textContent = [job.stage, job.total>0 ? `${job.done}/${job.total} 项` : '', job.bytes?`原始文件 ${bytes(job.bytes)}`:'',
+  const {day, scope, filters, record, destination} = job.params;
+  const range = {all:'全天全部', selected:'手动勾选', timed:'时段全部', filtered:filters?.mode || '筛选记录'}[scope];
+  $('job-name').textContent = [job.name, day, range, record && `记录 ID ${record}`].filter(Boolean).join(' · ');
+  const status = {queued:'排队中', running:'运行中', done:'已完成', partial:'部分完成', failed:'失败'}[job.state];
+  $('job-detail').textContent = [status, job.stage, job.total>0 ? `${job.done}/${job.total} 项` : '', job.bytes?`原始文件 ${bytes(job.bytes)}`:'',
     job.downloaded?`本次传输 ${bytes(job.downloaded)}`:'',job.error_count?`${job.error_count} 项待处理`:'',job.message].filter(Boolean).join(' · ');
-  $('job-path').textContent = job.path || '';
-  $('job-path').title = job.path || '';
+  $('job-path').textContent = job.path || destination || '';
+  $('job-path').title = $('job-path').textContent;
   if (job.path && job.name==='下载原始数据') $('job-path').textContent += '  （详见记录清单.csv和文件清单.csv）';
-  $('zip-raw').hidden = job.name !== '下载原始数据' || !['done','partial'].includes(job.state);
+  $('open-download-folder').hidden = job.name !== '下载原始数据' || !job.path || !['done','partial'].includes(job.state);
+  $('retry').disabled = jobRequestPending;
   $('retry').hidden = job.name !== '下载原始数据' || !['partial','failed'].includes(job.state);
   $('dismiss-job').hidden = isActive();
 }
 
-async function startJob(path, data) {
-  if (isActive()) throw new Error('已有任务正在运行');
-  notice();
-  currentJob = await api(path,data);
-  renderJob();
+function showJob(job) {
+  currentJob = job;
   clearTimeout(pollId);
-  pollId = setTimeout(guard(poll),300);
+  renderJob();
+  if (isActive()) pollId = setTimeout(guard(poll),300);
+}
+
+async function restoreJob() {
+  const {job} = await api('/api/jobs/latest');
+  if (job && (['queued','running'].includes(job.state) || job.id !== sessionStorage.getItem('box-dismissed-job'))) {
+    showJob(job);
+  }
+}
+
+async function startJob(path, data) {
+  if (jobRequestPending || isActive()) throw new Error('已有任务正在运行');
+  notice();
+  jobRequestPending = true;
+  renderJob();
+  try {
+    const job = await api(path,data);
+    showJob(job);
+    if (!isActive() && job.name === '读取机器人照片') await poll();
+  } catch (error) {
+    if (error.message.startsWith('已有任务运行')) await restoreJob();
+    throw error;
+  } finally {
+    jobRequestPending = false;
+    renderJob();
+  }
 }
 
 async function poll() {
   if (!currentJob) return;
-  try { currentJob = await api(`/api/job/${currentJob.id}`); }
+  const id = currentJob.id;
+  try {
+    const job = await api(`/api/job/${id}`);
+    if (currentJob?.id !== id) return;
+    currentJob = job;
+  }
   catch (error) {
-    if (isActive()) pollId = setTimeout(guard(poll),1500);
+    if (currentJob?.id === id && isActive()) pollId = setTimeout(guard(poll),1500);
     throw error;
   }
   renderJob();
@@ -347,6 +408,7 @@ async function scanDay(manual=false) {
   syncRequest = promise;
   return promise;
 }
+const downloadOutcomes = {failures:'放置失败',anomalies:'执行异常'};
 const rawScope = () => document.querySelector('[name="raw-scope"]:checked').value;
 const reportFormat = () => document.querySelector('[name="report-format"]:checked').value;
 const formatNames = {xlsx:'Excel',csv:'CSV',pdf:'PDF',zip:'证据包 ZIP'};
@@ -398,7 +460,7 @@ function visibleCatalog() {
   const scope = rawScope();
   return invalidTime() ? [] : (catalog?.records || []).filter(row=>{
     const time = row.occurred.slice(11,16);
-    return (!start || time>=start) && (!end || time<=end) && (scope!=='errors' || row.error);
+    return (!start || time>=start) && (!end || time<=end) && (!downloadOutcomes[scope] || row.outcome===downloadOutcomes[scope]);
   });
 }
 
@@ -406,24 +468,32 @@ function updateDownloadButton() {
   const scope = rawScope();
   const rows = visibleCatalog();
   const wholeDay = scope==='all' && !timeFilter().some(Boolean) && catalog?.dates.includes(catalog.day);
-  const localErrors = scope==='errors' && catalog?.unlinked_errors && !invalidTime();
+  const unlinked = unlinkedDownloadCount();
   const selected = rows.filter(row=>chosenSources.has(row.source));
-  const allowed = scope==='selected' ? selected.length : wholeDay || rows.length || localErrors;
-  $('start-download').disabled = Boolean(isActive() || !catalog || !allowed);
+  const allowed = scope==='selected' ? selected.length : wholeDay || rows.length || unlinked;
+  $('start-download').disabled = Boolean(isActive() || jobRequestPending || !catalog || !allowed);
   const count = scope==='selected' ? selected.length : rows.length;
-  $('start-download').textContent = wholeDay ? '下载全天原始数据' : scope==='errors' ? '下载放置错误' : count ? `下载 ${count} 条` : '开始下载';
+  $('start-download').textContent = wholeDay ? '下载全天原始数据' : downloadOutcomes[scope] ? `下载${downloadOutcomes[scope]}` : count ? `下载 ${count} 条` : '开始下载';
+}
+
+function unlinkedDownloadCount() {
+  if (invalidTime()) return 0;
+  const [start,end] = timeFilter();
+  const times = catalog?.unlinked_times[downloadOutcomes[rawScope()]] || [];
+  return times.filter(time=>(!start || time>=start) && (!end || time<=end)).length;
 }
 
 function renderCatalog() {
   const rows = visibleCatalog();
   const selectable = rawScope()==='selected';
   $('catalog-note').textContent = catalog ? `机器人有 ${catalog.dates.length} 个日期目录 · 本日 ${catalog.records.length} 条执行目录` : '选择日期后读取机器人目录。';
-  const errors = '按现场确认的放偏、放错格等「未到位」筛选。';
-  const missing = catalog?.unlinked_errors ? `另有 ${catalog.unlinked_errors} 条手工错误记录未关联原始目录。` : '';
-  $('scope-note').textContent = invalidTime() ? '起始时间不能晚于结束时间。' : selectable ? '勾选要下载的记录。时间留空可查看全天。' : rawScope()==='errors' ? `${errors}${missing}` : timeFilter().some(Boolean) ? '下载时间范围内的完整执行目录，含结束时间所在分钟。' : '时间留空时，下载日期目录内的全部原始文件。';
+  const outcome = downloadOutcomes[rawScope()];
+  const unlinked = unlinkedDownloadCount();
+  const missing = unlinked ? ` 另有 ${unlinked} 条仅有本地记录，随清单保存。` : '';
+  $('scope-note').textContent = invalidTime() ? '起始时间不能晚于结束时间。' : selectable ? '勾选要下载的记录。时间留空可查看全天。' : outcome ? `按现场结果「${outcome}」筛选。${missing}` : timeFilter().some(Boolean) ? '下载时间范围内的完整执行目录，含结束时间所在分钟。' : '时间留空时，下载日期目录内的全部原始文件。';
   $('catalog-empty').hidden = Boolean(rows.length);
   $('catalog-empty').textContent = catalog ? '当前范围没有匹配的执行目录。' : '加载后在这里预览当天的执行目录。';
-  $('catalog-rows').innerHTML = rows.map(row=>`<tr><td><input type="checkbox" value="${html(row.source)}" aria-label="勾选 ${html(row.occurred.slice(11,19))} ${html(row.pick_slot)} 到 ${html(row.place_slot)}" ${selectable?'':'disabled'} ${selectable && chosenSources.has(row.source)?'checked':''}></td><td class="time">${html(row.occurred.slice(11,19))}</td><td title="${html(row.source)}">${row.task_number?`<strong>${html(row.task_number)}</strong>　`:''}${html(row.pick_slot)} → ${html(row.place_slot)}</td><td><span class="tag ${row.error?'fail':row.outcome==='放置成功'?'pass':''}">${html(row.outcome)}</span></td></tr>`).join('');
+  $('catalog-rows').innerHTML = rows.map(row=>`<tr><td><input type="checkbox" value="${html(row.source)}" aria-label="勾选 ${html(row.occurred.slice(11,19))} ${html(row.pick_slot)} 到 ${html(row.place_slot)}" ${selectable?'':'disabled'} ${selectable && chosenSources.has(row.source)?'checked':''}></td><td class="time">${html(row.occurred.slice(11,19))}</td><td title="${html(row.source)}">${row.task_number?`<strong>${html(row.task_number)}</strong>　`:''}${html(row.pick_slot)} → ${html(row.place_slot)}</td><td><span class="tag ${row.outcome==='放置失败'?'fail':row.outcome==='执行异常'?'warn':row.outcome==='放置成功'?'pass':''}">${html(row.outcome)}</span></td></tr>`).join('');
   const select = $('select-visible');
   const selected = selectable ? rows.filter(row=>chosenSources.has(row.source)).length : 0;
   select.disabled = !selectable || !rows.length;
@@ -438,8 +508,8 @@ async function startDownload() {
   if (!catalog || invalidTime()) return;
   const data = {day:catalog.day,profile:catalog.profile,destination:$('destination').value,start,end};
   const rows = visibleCatalog();
-  if (scope==='errors') Object.assign(data,{scope:'filtered',filters:{mode:'放置错误'}});
-  else if (scope==='selected' || start || end) Object.assign(data,{scope:'selected',sources:rows.filter(row=>scope!=='selected' || chosenSources.has(row.source)).map(row=>row.source)});
+  if (downloadOutcomes[scope]) Object.assign(data,{scope:'filtered',filters:{mode:downloadOutcomes[scope]}});
+  else if (scope==='selected' || start || end) Object.assign(data,{scope:scope==='selected'?'selected':'timed',sources:rows.filter(row=>scope!=='selected' || chosenSources.has(row.source)).map(row=>row.source)});
   else data.scope = 'all';
   await startJob('/api/download',data);
 }
@@ -531,6 +601,7 @@ $('day').onchange = guard(async()=>{ $('phase_id').value=''; lastSync=null; sync
 function fillConnection(profile) {
   const form = $('config-form');
   for (const key of ['host','port','user','root']) form.elements[key].value = profile[key];
+  form.elements.scan_mode.value = profile.scan_mode || 'ssh';
   form.elements.password.value = '';
   form.elements.remember.checked = profile.remembered;
   form.elements.password.placeholder = profile.remembered ? '留空沿用已保存密码' : '留空使用 SSH 密钥';
@@ -614,8 +685,19 @@ $('phase-help').onclick = ()=>{
   $('phase-help-dialog').showModal();
 };
 $('retry').onclick = guard(()=>startJob('/api/retry-download',{job:currentJob.id}));
-$('zip-raw').onclick = guard(()=>startJob('/api/zip-raw',{job:currentJob.id}));
-$('dismiss-job').onclick = ()=>{ currentJob=null; renderJob(); };
+$('open-download-folder').onclick = guard(async event=>{
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    await api('/api/open-download-folder',{job:currentJob.id});
+  } finally {
+    button.disabled = false;
+  }
+});
+$('dismiss-job').onclick = ()=>{
+  sessionStorage.setItem('box-dismissed-job',currentJob.id);
+  showJob(null);
+};
 $('config-form').onsubmit = guard(async event=>{
   event.preventDefault();
   if (isActive()) throw new Error('请等下载或读图结束后再切换机器人');
@@ -669,22 +751,18 @@ fields('lower_color').onchange = updateLowerReview;
 $('quick-results').onclick = event=>{
   const status=event.target.closest('[data-outcome]')?.dataset.outcome;
   if (!status) return;
-  const previous = fields('outcome').value;
   fields('outcome').value=status;
-  if (status==='放置成功') fields('quality').value='到位';
-  if (status==='放置失败' && (previous!==status || !['未放置','未到位'].includes(fields('quality').value))) {
-    fields('quality').value = fields('failure_reason').value==='抓取失败' ? '未放置' : '未到位';
-  }
-  if (status==='执行异常' && previous!==status) fields('quality').value='未确认';
-  if (status==='待确认') fields('quality').value='未确认';
   renderQuick();
   updateLowerReview();
   if (!$('exception-fields').hidden) void refreshLowerHint();
 };
+fields('issue').onchange = ()=>{
+  fields('issue').dataset.original = '';
+  $('legacy-exception-note').hidden = true;
+};
 fields('failure_reason').onchange = ()=>{
   fields('failure_reason').dataset.original = '';
-  if (fields('failure_reason').value==='抓取失败') fields('quality').value='未放置';
-  if (fields('failure_reason').value==='放偏') fields('quality').value='未到位';
+  $('legacy-failure-note').hidden = true;
 };
 fields('color').onchange = ()=>{ updateCustomColor(); if (! $('custom-color').hidden) fields('color_custom').focus(); };
 $('record-images').onchange = event=>{
@@ -788,7 +866,8 @@ editor.onsubmit = guard(async event=>{
     const values=Object.fromEntries(new FormData(editor));
     if (values.outcome==='放置失败') {
       values.issue = fields('failure_reason').dataset.original || values.failure_reason;
-    } else if (values.outcome!=='执行异常') values.issue = '';
+    } else if (values.outcome==='执行异常') values.issue ||= fields('issue').dataset.original;
+    else values.issue = '';
 
     if (values.color==='__custom__') {
       values.color=values.color_custom.trim();
@@ -822,6 +901,7 @@ editor.onsubmit = guard(async event=>{
 guard(async()=>{
   const today=await api('/api/state');
   $('day').value=today.day;
+  await guard(restoreJob)();
   await load();
   if (state.ssh_configured || state.replay) {
     $('auto-scan').checked = sessionStorage.getItem('box-auto-sync')!=='off';

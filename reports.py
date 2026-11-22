@@ -17,13 +17,13 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont, TTFError
 from reportlab.platypus import Image as ReportImage, KeepTogether, LongTable, Paragraph, SimpleDocTemplate, Spacer, TableStyle
 
-from model import csv_data, execution_anomaly, is_error, metrics, summaries
+from model import csv_data, execution_anomaly, metrics, summaries
 
 COLUMNS = {'seq':'序号', 'id':'记录 ID', 'occurred':'测试时间', 'task_number':'任务号', 'task_id':'机器人任务 ID',
            'pick_slot':'取箱格位', 'place_slot':'放箱格位',
            'phase':'阶段', 'conditions':'阶段条件', 'pick_method':'拆垛方式', 'place_method':'码垛方式',
            'color':'当前箱色', 'lower_report':'下层箱色',
-           'outcome':'现场结果', 'quality':'到位判定', 'issue':'失败原因／异常类型', 'direction':'偏移方向',
+           'outcome':'现场结果', 'issue':'失败原因／异常类型', 'direction':'偏移方向',
            'pick_status':'机器抓取', 'place_status':'机器放置', 'robot_pick_code':'抓取错误码', 'robot_place_code':'放置错误码',
            'robot_message':'机器说明', 'description':'异常说明', 'notes':'备注', 'source':'机器人执行目录',
            'source_time':'JSON 开始时间', 'source_warning':'来源提示', 'job_id':'机器人作业 ID', 'attachment_count':'图片数'}
@@ -47,7 +47,7 @@ def detail(rows, csv_format=False):
 
 
 def anomalies(rows):
-    return [row for row in rows if is_error(row) or execution_anomaly(row) or row['issue'] or row['outcome'] == '放置失败']
+    return [row for row in rows if execution_anomaly(row) or row['issue'] or row['outcome'] == '放置失败']
 
 
 def table_sheet(sheet, headers, data):
@@ -112,6 +112,29 @@ def proof_name(row, evidence):
     return f"图片/{row['seq']:04}_{evidence['id']}.{evidence['file'].rsplit('.',1)[-1]}"
 
 
+def pdf_issue_detail(row):
+    direction = row['direction']
+    if direction in ('前', '后', '左', '右'):
+        direction = f'向{direction}'
+    field_result = ' · '.join(filter(None, (row['outcome'], row['issue'], direction)))
+    machine = []
+    for label, prefix in (('抓取', 'pick'), ('放置', 'place')):
+        status, code = row[f'{prefix}_status'], row[f'robot_{prefix}_code']
+        if status or code:
+            machine.append(f'{label}{status or "未知"}' + (f'（{code}）' if code else ''))
+    lines = [f'现场结果：{field_result}']
+    if row['description']:
+        lines.append(f"现场说明：{row['description']}")
+    methods = ' · '.join(filter(None, (row['pick_method'], row['place_method'])))
+    if methods:
+        lines.append(f'操作方式：{methods}')
+    if machine:
+        lines.append('机器人状态：' + '／'.join(machine))
+    if row['robot_message']:
+        lines.append(f"机器人日志：{row['robot_message']}")
+    return '\n'.join(lines)
+
+
 def pdf(store, day, rows, query, evidence):
     out = io.BytesIO()
     font = font_name()
@@ -155,11 +178,10 @@ def pdf(store, day, rows, query, evidence):
                  [102,111,40,57,48,56,90])]
     issues = anomalies(rows)
     if issues:
-        story += [p('异常明细','heading'), table(['序号／任务','时间／格位','箱色／下层','结果／异常'],
+        story += [p('异常明细','heading'), table(['序号／任务','时间／格位','箱色／下层','现场结果与机器人信息'],
                   ([f"{r['seq']} / {r['task_number'] or '—'}", f"{r['occurred'][11:19]}\n{r['pick_slot']} → {r['place_slot']}",
                     f"{r['color']} / {r['lower_report']}",
-                    f"{r['outcome']} / {r['quality']}\n" + ' · '.join(v for v in (r['pick_method'],r['place_method'],
-                    r['issue'],r['direction'],r['description'],r['robot_message']) if v)] for r in issues),
+                    pdf_issue_detail(r)] for r in issues),
                   [63,118,78,245])]
     photos = []
     for row, item in evidence:

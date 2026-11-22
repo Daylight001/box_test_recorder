@@ -133,7 +133,12 @@ def ssh_client(password, endpoint=None):
 def robot(password, endpoint=None):
     with ssh_client(password, endpoint) as client, client.open_sftp() as sftp:
         sftp.get_channel().settimeout(18)
-        yield SftpSource(sftp, endpoint.root if endpoint else ROBOT_ROOT)
+        root = endpoint.root if endpoint else ROBOT_ROOT
+        if endpoint and endpoint.scan_mode == 'sftp':
+            # The cloud gateway resolves the instance through a path stat before directory enumeration.
+            if not stat.S_ISDIR(sftp.stat(root).st_mode or 0):
+                raise ValueError('执行记录父路径不是目录')
+        yield SftpSource(sftp, root)
 
 
 REMOTE_SNAPSHOT = r"""
@@ -432,6 +437,10 @@ class Jobs:
             state = self.states.get(jid)
             return dict(state) if state else None
 
+    def latest(self):
+        with self.lock:
+            return dict(self.states[next(reversed(self.states))]) if self.states else None
+
 
 def save_image(store, record_id, content, label, kind, remote_key=None):
     if not content or len(content) > 15_000_000:
@@ -651,7 +660,11 @@ def archive_name(day, rows, query, namespace=''):
         return f'execution_records_{day}_全部'
     identity = json.dumps({'filters': query, 'selection': sorted((r['id'], r['source'] or '') for r in rows)},
                           ensure_ascii=False, sort_keys=True)
-    return f'execution_records_{day}_筛选_{hashlib.sha256(identity.encode()).hexdigest()[:12]}'
+    label = {'放置失败':'放置失败','执行异常':'执行异常'}.get(query.get('mode'))
+    if query.get('range') in ('时段全部','手动勾选'):
+        label = query['range']
+    suffix = hashlib.sha256(identity.encode()).hexdigest()[:12]
+    return f'execution_records_{day}_{label or "筛选"}_{suffix}'
 
 
 def download(source, store, day, target_parent, rows, all_rows, query, progress, namespace=''):
@@ -737,17 +750,17 @@ def download(source, store, day, target_parent, rows, all_rows, query, progress,
                         dest = inside(root, ('现场附件', f"{row['seq']:04}-{evidence['file']}"))
                         dest.parent.mkdir(exist_ok=True)
                         shutil.copyfile(store.images / evidence['file'], dest)
-                        manifest.append([row['seq'], row['task_number'], row['occurred'], row['outcome'], row['quality'],
+                        manifest.append([row['seq'], row['task_number'], row['occurred'], row['outcome'],
                                          source_name or '', '附现场照片', f'现场附件/{dest.name}'])
                     except (OSError, ValueError) as error:
                         file_results.append((('现场附件', evidence['file']), 0, '复制失败', str(error)))
                         errors += 1
-        manifest.append([row['seq'], row['task_number'], row['occurred'], row['outcome'], row['quality'], source_name or '', status, ''])
+        manifest.append([row['seq'], row['task_number'], row['occurred'], row['outcome'], source_name or '', status, ''])
     if rows is None:
         for unlinked in sorted(set(known) - linked):
             status = '有未完成项' if set(known[unlinked]) - {'已下载', '已校验，跳过'} else '已保存'
-            manifest.append(['', '', '', '未关联现场记录', '', unlinked, status, ''])
-    atomic_write(root / '记录清单.csv', csv_data(('测试序号', '任务号', '时间', '现场结果', '到位判定', '源目录', '下载状态', '现场附件'), manifest))
+            manifest.append(['', '', '', '未关联现场记录', unlinked, status, ''])
+    atomic_write(root / '记录清单.csv', csv_data(('测试序号', '任务号', '时间', '现场结果', '源目录', '下载状态', '现场附件'), manifest))
     atomic_write(root / '文件清单.csv', csv_data(('相对路径', '字节', '状态', '说明'),
                  (('/'.join(parts), size, status, info) for parts, size, status, info in file_results)))
     members = [('/'.join(parts)) for parts, _, status, _ in file_results if status in ('已下载', '已校验，跳过')]

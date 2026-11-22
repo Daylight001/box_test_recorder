@@ -37,7 +37,7 @@ class Verification(unittest.TestCase):
         template = next(t for t in templates() if t['number'] == task)
         return {'day':DAY,'occurred':f'{DAY}T{time}','task_number':task,'pick_slot':template['pick'],
                 'place_slot':template['place'],'pallet':'B/B1','pick_method':'双臂直抓','place_method':'侧推式放',
-                'color':color,'outcome':'放置成功','quality':'到位',**updates}
+                'color':color,'outcome':'放置成功',**updates}
 
     def fixture(self, dirname, task):
         value = self.form('10:00:00' if task=='05' else '10:02:00',task)
@@ -78,9 +78,14 @@ class Verification(unittest.TestCase):
         self.assertEqual(len(rows[-1]['evidence']),1)
         self.assertEqual(metrics(rows)['到位率'],'1/2 · 50.00%')
         self.assertEqual([r['id'] for r in filtered(rows,{'mode':'放置错误','color':'蓝色'})],[manual])
-        self.store.save(self.form('10:06:00','09',outcome='异常',quality='到位',issue='放置后执行异常'))
+        anomaly = self.form('10:06:00','09',outcome='执行异常',issue='放置后执行异常')
+        anomaly_id = self.store.save(anomaly)
+        with self.store.connect(write=True) as conn:
+            self.store._update(conn, anomaly_id, {'quality':'到位'})
+        self.store.save(anomaly, anomaly_id)
         rows=self.store.rows(DAY)
         self.assertEqual(rows[-1]['lower_report'],'黄色')
+        self.assertEqual(rows[-1]['quality'],'到位')
         self.assertEqual(metrics(rows)['到位率'],'1/2 · 50.00%')
         self.assertEqual(metrics(rows)['执行异常'],1)
 
@@ -132,7 +137,9 @@ class Verification(unittest.TestCase):
         result=download(FailureOnce(self.source_root),self.store,DAY,target,selected,rows,opts,lambda **_:None)
         path=Path(result['path'])
         self.assertEqual(result['error_count'],1)
-        self.assertIn('缺少机器人原始目录',(path/'记录清单.csv').read_text(encoding='utf-8-sig'))
+        manifest = (path/'记录清单.csv').read_text(encoding='utf-8-sig')
+        self.assertIn('缺少机器人原始目录', manifest)
+        self.assertNotIn('到位判定', manifest.splitlines()[0])
         self.assertEqual(len(list((path/'现场附件').iterdir())),1)
         self.assertFalse((path/DAY/TASK9).exists())
         self.assertEqual(next((path/'.下载状态').glob('*.part')).stat().st_size,512*1024)
@@ -185,8 +192,11 @@ class Verification(unittest.TestCase):
                                 '码垛方式':'双臂直放','下层箱色':'黄色','任务号':'05'}.items():
             self.assertEqual((cells[label].data_type,cells[label].number_format,cells[label].value),('s','@',expected))
         self.assertNotIn('轮次',cells)
+        self.assertNotIn('到位判定', cells)
+        self.assertNotIn('到位判定', [cell.value for cell in workbook['异常明细'][1]])
         self.assertEqual(workbook['异常明细'].max_row,2)
         values=list(csv.DictReader(io.StringIO(output['csv'].decode('utf-8-sig'))))
+        self.assertNotIn('到位判定', values[0])
         self.assertEqual(values[0]['备注'],"'=1+1")
         self.assertEqual(values[0]['取箱格位'],'1\u20112\u20113')
         self.assertEqual(values[0]['放箱格位'],'1\u20111\u20112')
@@ -195,6 +205,7 @@ class Verification(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(output['zip'])) as content:
             self.assertIsNone(content.testzip())
             self.assertEqual(len(content.namelist()),5)
+            self.assertNotIn('到位判定', content.read('测试明细.csv').decode('utf-8-sig').splitlines()[0])
             self.assertTrue(any(n.startswith('图片/') for n in content.namelist()))
         empty=build_export('zip',self.store,DAY,r,dict_,set())
         with zipfile.ZipFile(io.BytesIO(empty)) as content:
@@ -294,16 +305,30 @@ class Verification(unittest.TestCase):
     def test_rate_uses_field_result_and_excludes_execution_anomalies(self):
         for second in range(9):
             self.store.save(self.form(f'10:00:{second:02}','05'))
-        self.store.save(self.form('10:01:00','09',outcome='放置失败',quality='未到位',issue='放偏'))
-        self.store.save(self.form('10:02:00','09',outcome='放置失败',quality='未到位',issue='抓取失败'))
-        self.store.save(self.form('10:03:00','09',outcome='异常',quality='未到位',issue='手动停止'))
+        self.store.save(self.form('10:01:00','09',outcome='放置失败',issue='放偏'))
+        grab = self.store.save(self.form('10:02:00','09',outcome='执行异常',issue='抓取失败'))
+        stop = self.store.save(self.form('10:03:00','09',outcome='执行异常',issue='手动停止'))
+        with self.store.connect(write=True) as conn:
+            self.store._update(conn, grab, {'outcome':'放置失败','quality':'未到位'})
+            self.store._update(conn, stop, {'outcome':'放置失败','quality':'未放置'})
         rows = self.store.rows(DAY)
         totals = metrics(rows)
-        self.assertEqual(totals['到位率'], '9/11 · 81.82%')
-        self.assertEqual((totals['放置成功'],totals['放置失败'],totals['执行异常']), (9,2,1))
+        self.assertEqual(totals['到位率'], '9/10 · 90.00%')
+        self.assertEqual((totals['放置成功'],totals['放置失败'],totals['执行异常']), (9,1,2))
         self.assertEqual(len(filtered(rows,{'mode':'放置错误'})),1)
+        self.assertEqual([r['id'] for r in filtered(rows,{'mode':'执行异常'})], [grab, stop])
         self.assertEqual(rows[-2]['quality'],'未放置')
         self.assertEqual(rows[-1]['outcome'],'执行异常')
+        with self.store.connect() as conn:
+            self.assertEqual(conn.execute('SELECT outcome FROM records WHERE id=?', (grab,)).fetchone()[0], '放置失败')
+
+    def test_offset_direction_is_only_saved_for_placement_failures(self):
+        failure = self.form('10:01:00', '09', outcome='放置失败', issue='放偏', direction='前')
+        rid = self.store.save(failure)
+        self.assertEqual(self.store.rows(DAY)[0]['direction'], '前')
+        self.store.save({**failure, 'outcome':'执行异常', 'issue':'手动停止'}, rid)
+        row = self.store.rows(DAY)[0]
+        self.assertEqual((row['outcome'], row['issue'], row['direction']), ('执行异常', '手动停止', ''))
 
     def test_historical_records(self):
         original=Path(__file__).resolve().parents[2]/'data'/'原始数据'

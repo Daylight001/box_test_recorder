@@ -17,9 +17,9 @@ COLORS = ('黄色', '蓝色', '灰色', '未知')
 PICK_METHODS = ('双臂直抓', '侧拉式抓')
 PLACE_METHODS = ('双臂直放', '侧推式放')
 OUTCOMES = ('待确认', '放置成功', '放置失败', '执行异常')
-FAILURE_REASONS = ('抓取失败', '放偏', '其它')
-QUALITY = ('未确认', '到位', '未到位', '未放置')
-ISSUES = ('放偏', '放错格', '抓取失败', '放置中断', '目标位置占用', '感知／定位异常', '放置后执行异常', '手动停止', '其他')
+FAILURE_REASONS = ('放偏', '其他')
+PLACEMENT_QUALITY = {'放置成功': '到位', '放置失败': '未到位', '待确认': '未确认'}
+ISSUES = ('抓取失败', '放置中断', '目标位置占用', '感知／定位异常', '放置后执行异常', '手动停止', '其他')
 DIRECTIONS = ('前', '后', '左', '右', '多方向', '方向未记录')
 CAPTURE = re.compile(r'(?P<time>\d{2}-\d{2}-\d{2}-\d{6})_(?P<pick>\d+-\d+-\d+)_to_(?P<place>\d+-\d+-\d+)')
 SLOT = re.compile(r'[1-9]\d{0,2}-[1-9]\d{0,2}-[1-9]\d{0,2}')
@@ -278,24 +278,22 @@ class Store:
             raise ValueError('测试时间须属于所选日期')
         fields = {key: str(payload.get(key, '')).strip() for key in (
             'task_number', 'pick_slot', 'place_slot', 'pick_method', 'place_method',
-            'color', 'lower_color', 'outcome', 'quality', 'issue', 'direction', 'description', 'notes')}
+            'color', 'lower_color', 'outcome', 'issue', 'direction', 'description', 'notes')}
         for k in ('pick_slot', 'place_slot'):
             if fields[k] and not SLOT.fullmatch(fields[k]):
                 raise ValueError('格位使用行-列-层，例如 1-2-3')
         if fields['outcome'] == '异常':
             fields['outcome'] = '执行异常'
-        if fields['issue']=='抓取失败' and fields['outcome']=='放置失败':
-            fields['quality'] = '未放置'
-        if fields['outcome'] not in OUTCOMES or fields['quality'] not in QUALITY:
-            raise ValueError('请选择现场结果和到位判定')
+        if fields['outcome'] == '放置失败' and fields['issue'] == '抓取失败':
+            fields['outcome'] = '执行异常'
+        if fields['outcome'] not in OUTCOMES:
+            raise ValueError('请选择现场结果')
+        if fields['outcome'] != '放置失败':
+            fields['direction'] = ''
+        fields['quality'] = PLACEMENT_QUALITY.get(fields['outcome'],
+                                                  '未放置' if fields['issue'] == '抓取失败' else '未确认')
         fields['color'] = color_name(fields['color']) or '未知'
         fields['lower_color'] = color_name(fields['lower_color'])
-        if fields['outcome'] == '放置成功' and fields['quality'] != '到位':
-            raise ValueError('放置成功对应现场判定到位')
-        if fields['outcome'] == '放置失败' and fields['quality'] not in ('未到位', '未放置'):
-            raise ValueError('放置失败请选择未到位或未放置')
-        if fields['issue'] in ('放偏', '放错格') and fields['outcome'] != '待确认' and fields['quality'] != '未到位':
-            raise ValueError('放偏或放错格对应现场未到位')
         if fields['outcome'] not in ('待确认', '执行异常') and not all(fields[k] for k in ('pick_slot', 'place_slot')):
             raise ValueError('请填写取箱、放箱位置')
         fields = {k: v[:4000] if k in ('description', 'notes') else v[:100] for k, v in fields.items()}
@@ -313,8 +311,12 @@ class Store:
                 # The occurrence time is passed separately so offline records get the correct defaults.
                 fields.pop('occurred')
                 return self._insert(conn, day, occurred, **fields)
-            if not conn.execute('SELECT 1 FROM records WHERE id=? AND day=?', (rid, day)).fetchone():
+            previous = conn.execute('SELECT outcome, quality, issue FROM records WHERE id=? AND day=?', (rid, day)).fetchone()
+            if not previous:
                 raise ValueError('本日期没有这条记录')
+            if fields['outcome'] == '执行异常' and fields['issue'] != '抓取失败':
+                if previous['outcome'] in ('异常', '执行异常') or legacy_unplaced(previous):
+                    fields['quality'] = previous['quality']
             self._update(conn, rid, fields)
             return rid
 
@@ -329,7 +331,10 @@ class Store:
                 images[item['record_id']].append(dict(item))
         for row in rows:
             row['evidence'] = images[row['id']]
-            if row['outcome'] == '异常':
+            if legacy_unplaced(row):
+                row['outcome'] = '执行异常'
+                row['quality'] = '未放置'
+            elif row['outcome'] == '异常':
                 row['outcome'] = '执行异常'
             row['occurred'] = capture_time(day,row['source']) or row['occurred']
             for legacy in ('pallet','actual_slot','occupancy','incident'):
@@ -401,8 +406,12 @@ FILTERS = ('task_number', 'color', 'phase_id', 'issue', 'pick_method', 'place_me
 MODES = ('放置错误', '放置失败', '待确认', '机器人放置失败', '机器人抓放失败', '执行异常')
 
 
+def legacy_unplaced(row):
+    return row['outcome'] == '放置失败' and (row['quality'] == '未放置' or row['issue'] == '抓取失败')
+
+
 def is_error(row):
-    return row['outcome'] == '放置失败' and row['quality'] == '未到位'
+    return row['outcome'] == '放置失败'
 
 
 def execution_anomaly(row):
