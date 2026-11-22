@@ -267,6 +267,12 @@ class Verification(unittest.TestCase):
         self.assertNotIn('password', connection.public())
         application.post('/api/connection', {'host':default.host,'user':default.user,'root':default.root})
         self.assertEqual(application.store.rows(DAY)[0]['id'], manual_id)
+        restored = ConnectionSettings(application.home)
+        self.assertEqual({profile['key'] for profile in restored.public()['profiles']},
+                         {default.key, Endpoint.parse(alternate).key})
+        self.assertTrue(all('password' not in profile for profile in restored.public()['profiles']))
+        application.post('/api/connection', {**alternate, 'password':''})
+        self.assertEqual(application.connection.password, alternate['password'] if SUPPORTED_PASSWORD_STORAGE else '')
 
     def test_photo_color_hints_are_conservative(self):
         rid = self.store.save(self.form('10:00:00','05',color='灰色'))

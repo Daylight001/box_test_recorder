@@ -78,12 +78,17 @@ class ConnectionSettings:
         self.path = home / 'robot_connection.json'
         self.endpoint = Endpoint()
         self.saved = {}
+        self.profiles = {}
         self.password = None
         self.warning = ''
         try:
             payload = json.loads(self.path.read_text(encoding='utf-8'))
             self.endpoint = Endpoint.parse(payload['endpoint'])
             self.saved = payload.get('passwords', {})
+            for item in payload.get('profiles', []):
+                profile = Endpoint.parse(item)
+                self.profiles[profile.key] = profile
+            self.profiles[self.endpoint.key] = self.endpoint
             self.password = self.remembered(self.endpoint)
         except FileNotFoundError:
             pass
@@ -109,12 +114,17 @@ class ConnectionSettings:
             saved[endpoint.key] = base64.b64encode(protect(password.encode())).decode()
         else:
             saved.pop(endpoint.key, None)
-        self.write(endpoint, saved)
+        profiles = {**self.profiles, self.endpoint.key:self.endpoint, endpoint.key:endpoint}
+        self.write(endpoint, saved, profiles)
+        self.profiles = profiles
         self.endpoint, self.saved, self.password = endpoint, saved, password or ''
         self.warning = ''
 
-    def write(self, endpoint, saved):
-        atomic_write(self.path, json.dumps({'endpoint': asdict(endpoint), 'passwords': saved}, ensure_ascii=False).encode())
+    def write(self, endpoint, saved, profiles=None):
+        profiles = self.profiles if profiles is None else profiles
+        atomic_write(self.path, json.dumps({'endpoint': asdict(endpoint), 'passwords': saved,
+                                          'profiles':[asdict(profile) for profile in profiles.values()]},
+                                         ensure_ascii=False).encode())
 
     def disconnect(self):
         saved = dict(self.saved)
@@ -124,4 +134,6 @@ class ConnectionSettings:
 
     def public(self):
         return {**asdict(self.endpoint), 'can_remember': SUPPORTED_PASSWORD_STORAGE,
-                'remembered': self.endpoint.key in self.saved, 'warning': self.warning}
+                'remembered': self.endpoint.key in self.saved, 'warning': self.warning,
+                'profiles':[{**asdict(profile),'key':profile.key,'remembered':profile.key in self.saved}
+                            for profile in self.profiles.values()]}

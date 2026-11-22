@@ -521,16 +521,26 @@ for (const button of document.querySelectorAll('[data-close]')) button.onclick =
 for (const field of document.querySelectorAll('.filter')) field.onchange = guard(load);
 $('clear-filters').onclick = guard(async()=>{ document.querySelectorAll('.filter').forEach(el=>el.value=''); await load(); });
 $('day').onchange = guard(async()=>{ $('phase_id').value=''; lastSync=null; syncRevision=null; await load(); if ($('auto-scan').checked) await scanDay(); else syncStatus('点击手动刷新读取所选日期'); });
+function fillConnection(profile) {
+  const form = $('config-form');
+  for (const key of ['host','port','user','root']) form.elements[key].value = profile[key];
+  form.elements.password.value = '';
+  form.elements.remember.checked = profile.remembered;
+  form.elements.password.placeholder = profile.remembered ? '留空沿用已保存密码' : '留空使用 SSH 密钥';
+}
+
 $('connection').onclick = ()=>{
-  const form=$('config-form');
-  form.reset();
-  for (const key of ['host','port','user','root']) form.elements[key].value = state.connection[key];
-  form.elements.remember.checked = state.connection.remembered;
+  const profiles = state.connection.profiles || [];
+  selectOptions($('connection-history'),profiles.map(p=>[p.key,`${p.user}@${p.host}:${p.port} · ${p.root}`]),'新建连接',state.profile);
+  fillConnection(state.connection);
   $('remember-label').hidden = !state.connection.can_remember;
-  form.elements.password.placeholder = state.connection.remembered ? '留空沿用已保存密码' : '留空使用 SSH 密钥';
   if (currentJob && isActive()) notice('下载或读图完成后即可切换机器人',false,'connection-notice');
   else notice(state.connection.warning,false,'connection-notice');
   $('config-dialog').showModal();
+};
+$('connection-history').onchange = ()=>{
+  const profile = (state.connection.profiles || []).find(p=>p.key===$('connection-history').value);
+  fillConnection(profile || {host:'',port:22,user:'',root:'',remembered:false});
 };
 $('dimension').innerHTML = options(dimensions);
 $('dimension').onchange = renderGroups;

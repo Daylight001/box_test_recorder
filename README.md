@@ -16,6 +16,8 @@
 
 下层箱色按同日、同阶段、相同放箱行列及低一层的历史记录推算。仅采用已确认到位且颜色已知的最近记录。遇到较新的不确定结果或疑似重新堆垛时，允许人工填写。已有人工填写值优先，首层显示不适用。
 
+偏移方向描述箱子相对目标位置的偏差。以机器人放下箱子时的朝向为准，机器人面向的一侧为前，左、右按机器人自身视角判断。
+
 ## 下载与复盘
 
 - 在「下载与导出 → 机器人原始数据」读取 SSH 配置目录下的日期和执行记录。选择机器人日期，或指定日期再读取。可输入起止时间，精确至分钟并包含结束分钟。全天留空时会递归复制整个日期目录，保留任务目录和空目录。
@@ -35,3 +37,19 @@
 ```
 
 回放仅从指定目录读取源文件。它支持与实际 SFTP 相同的扫描、下载与导出流程。自动化验证另覆盖下载中断补传、源文件版本变化、现场结果与机器人状态冲突、手工附件、下层箱色复盘字段保留及四种导出格式。
+
+## 合成数据演练
+
+`simulate_robot.py` 只需 Python 3.9+ 标准库。它生成独立的日期目录、`task.json` 和标有 `SIMULATION` 的头摄示意图。默认生成 12 次记录，逐步更新抓取和放置状态，包含抓取失败样例。放得是否到位由测试员在工具里确认。
+
+本地 PowerShell（在工具目录）
+
+```powershell
+$demo = Join-Path $env:LOCALAPPDATA 'FiveAges/BoxTestRecorderSimulation'
+.\.venv\Scripts\python.exe .\simulate_robot.py (Join-Path $demo 'execution_records') --count 12
+.\Start.ps1 -Port 8766 -ReplayRoot (Join-Path $demo 'execution_records') -DataDir (Join-Path $demo 'app-data')
+```
+
+云端 `python3 simulate_robot.py "$HOME/box-recorder-simulation/execution_records" --count 12` 可生成同样的纯合成目录。工具需要直连实例的 SSH 主机、端口、用户和已核对的主机密钥，且实例同时支持非交互式 SSH 命令及 SFTP。执行目录填写实例上打印出的绝对路径，可在实例终端运行 `realpath ~/box-recorder-simulation/execution_records` 查看。使用独立目录可把演练与现场记录隔离。
+
+在机器人连接窗口的「已保存的连接」可以切换历史主机、端口、账号和目录。勾选「记住密码」后，本机 Windows 用户可留空密码继续使用该配置。断开并清除当前密码会保留该连接的地址信息。

@@ -120,7 +120,9 @@
   </div>
   <div id="exception-fields" class="edit-grid" hidden>
     <label class="priority-label">异常类型<select name="issue"></select></label><label>到位判定<select name="quality"></select></label>
-    <label>偏移方向<select name="direction"></select></label>
+    <label>偏移方向<select name="direction" aria-describedby="direction-guide"></select>
+      <small id="direction-guide">以机器人放下箱子时的朝向为准：机器人面向的一侧为前，左、右按机器人自身视角判断。</small>
+    </label>
     <label id="lower-review" hidden>下层箱色<select name="lower_color" aria-describedby="lower-color-note"></select><small id="lower-color-note"></small></label>
     <label class="wide-field">异常说明<textarea name="description" rows="2"></textarea></label>
   </div>
@@ -148,6 +150,7 @@
 </form></dialog>
 <dialog id="config-dialog"><form id="config-form" class="dialog-body compact">
   <div class="dialog-head"><h2>机器人连接</h2><button type="button" class="close" data-close="config-dialog" aria-label="关闭">×</button></div>
+  <label>已保存的连接<select id="connection-history"></select></label>
   <div class="edit-grid">
     <label>机器人 IP 或主机名<input name="host" required spellcheck="false"></label>
     <label>SSH 端口<input name="port" type="number" min="1" max="65535" required></label>
