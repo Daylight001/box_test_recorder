@@ -19,7 +19,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
 from connections import ConnectionSettings, Endpoint
-from model import (DIRECTIONS, FILTERS, ISSUES, MODES, OUTCOMES, PICK_METHODS, PLACE_METHODS, QUALITY,
+from model import (DIRECTIONS, FAILURE_REASONS, FILTERS, ISSUES, MODES, OUTCOMES, PICK_METHODS, PLACE_METHODS, QUALITY,
                    Store, candidates, capture_time, day_string, filtered, is_error, metrics, now, summaries, templates)
 from reports import BASE_MIME, build_export
 from robot_data import Jobs, LocalSource, RecordSync, download, fetch_photos, robot, robot_snapshot, save_image, photo_color_hint, zip_download
@@ -137,7 +137,7 @@ class Application:
                     'connection':self.connection.public(), 'profile':self.connection.endpoint.key,
                     'directory':str(Path.home() / 'Downloads'), 'options':{
                         'colors':self.store.colors(),'picks':PICK_METHODS,'places':PLACE_METHODS,'outcomes': OUTCOMES,'quality':QUALITY,
-                        'issues':ISSUES,'directions':DIRECTIONS,'modes':MODES,'tasks':templates()}, **periods,
+                        'issues':ISSUES,'failure_reasons':FAILURE_REASONS,'directions':DIRECTIONS,'modes':MODES,'tasks':templates()}, **periods,
                     'all_totals':metrics(rows),'stats':metrics(selected),'groups':summaries(selected),'rows':selected,
                     'methods':{k:sorted({r[k] for r in rows if r[k]} | {p[k] for p in periods['phases']})
                                for k in ('pick_method','place_method')}}

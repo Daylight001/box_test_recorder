@@ -84,22 +84,22 @@ function render() {
     $('remote-day-options').innerHTML = options([], '选择机器人日期');
   }
   const [fraction, rate] = state.all_totals['到位率'].split(' · ');
-  $('kpis').innerHTML = `<div class="kpi lead"><span>放置到位率</span><strong>${html(rate)}</strong><small>${html(fraction)} 到位</small></div>`
-    + ['总记录','待确认','放置错误','执行异常'].map(key=>
+  $('kpis').innerHTML = `<div class="kpi lead"><span>放置到位率</span><strong>${html(rate)}</strong><small>${html(fraction)} 成功／已判成败</small></div>`
+    + ['总记录','待确认','放置失败','执行异常'].map(key=>
       `<div class="kpi"><span>${key}</span><strong>${html(state.all_totals[key])}</strong></div>`).join('');
   $('record-count').textContent = `显示 ${state.rows.length} / ${state.all_totals['总记录']} 条`;
   selectOptions($('mode'),opt.modes,'全部');
   const numbers = [...new Set([...opt.tasks.map(x=>x.number),...state.rows.map(r=>r.task_number).filter(Boolean),$('task_number').value].filter(Boolean))];
   selectOptions($('task_number'),[...numbers.filter(x=>x!=='__empty__').sort(),['__empty__','未填写']],'全部');
   selectOptions($('color'),opt.colors,'全部');
-  selectOptions($('issue'),[...opt.issues,['__empty__','未填写']],'全部');
+  selectOptions($('issue'),[...new Set([...opt.failure_reasons,...opt.issues]),['__empty__','未填写']],'全部');
   selectOptions($('pick_method'),[...state.methods.pick_method,['__empty__','未填写']],'全部');
   selectOptions($('place_method'),[...state.methods.place_method,['__empty__','未填写']],'全部');
   selectOptions($('phase_id'),state.phases.map(x=>[x.id,x.name]),'全部');
   if (!$('destination').value) $('destination').value = state.directory;
   $('empty-records').hidden = Boolean(state.rows.length);
   $('records').innerHTML = [...state.rows].reverse().map(r=>{
-    const style = r.outcome==='放置成功' ? 'pass' : r.outcome==='放置失败' ? 'fail' : r.outcome==='异常' ? 'warn' : '';
+    const style = r.outcome==='放置成功' ? 'pass' : r.outcome==='放置失败' ? 'fail' : r.outcome==='执行异常' ? 'warn' : '';
     const title = [r.issue,r.direction,r.description,r.source_warning].filter(Boolean).join(' · ');
     return `<tr data-record="${r.id}" class="record-row"><td class="seq">${r.seq}</td><td class="time" title="${html(r.occurred)}">${html(r.occurred.slice(11,19))}</td><td><b class="task">${html(r.task_number || '—')}</b></td>
       <td class="slots">${html(r.pick_slot || '—')} <span>→</span> ${html(r.place_slot || '—')}</td>
@@ -163,7 +163,12 @@ function fillEditor(payload={}) {
   selectOptions(fields('lower_color'),opt.colors,'未记录',row?.lower_color||'');
   selectOptions(fields('outcome'),opt.outcomes,null,row?.outcome||'待确认');
   selectOptions(fields('quality'),opt.quality,null,row?.quality||'未确认');
-  selectOptions(fields('issue'),opt.issues,'未选',row?.issue||'');
+  selectOptions(fields('issue'),[...new Set([...opt.issues,...(row?.outcome==='执行异常' && row.issue ? [row.issue] : [])])],
+    '未选',row?.outcome==='执行异常' ? row.issue : '');
+  const failure = row?.outcome==='放置失败' ? row.issue : '';
+  selectOptions(fields('failure_reason'),opt.failure_reasons,'未选',opt.failure_reasons.includes(failure) ? failure : failure ? '其它' : '');
+  fields('failure_reason').dataset.original = failure || '';
+
   selectOptions(fields('direction'),opt.directions,'未选',row?.direction||'');
   $('pick-methods').innerHTML = options([...new Set([...opt.picks,...state.methods.pick_method])]);
   $('place-methods').innerHTML = options([...new Set([...opt.places,...state.methods.place_method])]);
@@ -184,7 +189,9 @@ function fillEditor(payload={}) {
 
 function updateLowerReview() {
   const outcome = fields('outcome').value;
-  const details = ['放置失败','异常'].includes(outcome) || Boolean(fields('issue').value || fields('lower_color').value || fields('description').value);
+  $('failure-reason-field').hidden = outcome!=='放置失败';
+  $('exception-type-field').hidden = outcome!=='执行异常';
+  const details = ['放置失败','执行异常'].includes(outcome) || Boolean(fields('lower_color').value || fields('description').value);
   $('exception-fields').hidden = !details;
   $('lower-review').hidden = !details;
   const select = fields('lower_color');
@@ -662,20 +669,22 @@ fields('lower_color').onchange = updateLowerReview;
 $('quick-results').onclick = event=>{
   const status=event.target.closest('[data-outcome]')?.dataset.outcome;
   if (!status) return;
+  const previous = fields('outcome').value;
   fields('outcome').value=status;
   if (status==='放置成功') fields('quality').value='到位';
-  if (status==='放置失败' && fields('quality').value!=='未放置') fields('quality').value='未到位';
+  if (status==='放置失败' && (previous!==status || !['未放置','未到位'].includes(fields('quality').value))) {
+    fields('quality').value = fields('failure_reason').value==='抓取失败' ? '未放置' : '未到位';
+  }
+  if (status==='执行异常' && previous!==status) fields('quality').value='未确认';
   if (status==='待确认') fields('quality').value='未确认';
   renderQuick();
   updateLowerReview();
   if (!$('exception-fields').hidden) void refreshLowerHint();
 };
-fields('issue').onchange = ()=>{
-  if (fields('issue').value==='手动停止' && fields('outcome').value==='待确认') {
-    fields('outcome').value='异常';
-    renderQuick();
-  }
-  updateLowerReview();
+fields('failure_reason').onchange = ()=>{
+  fields('failure_reason').dataset.original = '';
+  if (fields('failure_reason').value==='抓取失败') fields('quality').value='未放置';
+  if (fields('failure_reason').value==='放偏') fields('quality').value='未到位';
 };
 fields('color').onchange = ()=>{ updateCustomColor(); if (! $('custom-color').hidden) fields('color_custom').focus(); };
 $('record-images').onchange = event=>{
@@ -777,6 +786,10 @@ editor.onsubmit = guard(async event=>{
   renderPendingPhotos();
   try {
     const values=Object.fromEntries(new FormData(editor));
+    if (values.outcome==='放置失败') {
+      values.issue = fields('failure_reason').dataset.original || values.failure_reason;
+    } else if (values.outcome!=='执行异常') values.issue = '';
+
     if (values.color==='__custom__') {
       values.color=values.color_custom.trim();
       if (!values.color) throw new Error('请填写新增颜色的名称');

@@ -35,7 +35,7 @@
     <label>结果<select id="mode" class="filter"></select></label>
     <label>任务<select id="task_number" class="filter"></select></label>
     <label>箱色<select id="color" class="filter"></select></label>
-    <label>异常类型<select id="issue" class="filter"></select></label>
+    <label>失败原因／异常类型<select id="issue" class="filter"></select></label>
     <label>阶段<select id="phase_id" class="filter"></select></label>
     <label>拆垛方式<select id="pick_method" class="filter"></select></label>
     <label>码垛方式<select id="place_method" class="filter"></select></label>
@@ -119,7 +119,8 @@
     <label class="priority-label">码垛方式<select name="place_method" required></select></label>
   </div>
   <div id="exception-fields" class="edit-grid" hidden>
-    <label class="priority-label">异常类型<select name="issue"></select></label><label>到位判定<select name="quality"></select></label>
+    <label class="priority-label" id="failure-reason-field" hidden>失败原因<select name="failure_reason"></select></label>
+    <label class="priority-label" id="exception-type-field" hidden>异常类型<select name="issue"></select></label><label>到位判定<select name="quality"></select></label>
     <label>偏移方向<select name="direction" aria-describedby="direction-guide"></select>
       <small id="direction-guide">以机器人放下箱子时的朝向为准：机器人面向的一侧为前，左、右按机器人自身视角判断。</small>
     </label>

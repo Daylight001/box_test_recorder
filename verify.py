@@ -81,7 +81,7 @@ class Verification(unittest.TestCase):
         self.store.save(self.form('10:06:00','09',outcome='异常',quality='到位',issue='放置后执行异常'))
         rows=self.store.rows(DAY)
         self.assertEqual(rows[-1]['lower_report'],'黄色')
-        self.assertEqual(metrics(rows)['到位率'],'2/3 · 66.67%')
+        self.assertEqual(metrics(rows)['到位率'],'1/2 · 50.00%')
         self.assertEqual(metrics(rows)['执行异常'],1)
 
     def test_lower_color_uses_confirmed_previous_layer_and_stops_at_rebuild(self):
@@ -291,6 +291,20 @@ class Verification(unittest.TestCase):
         self.assertEqual(hint()['color'],'蓝色')
         self.assertEqual(self.store.rows(DAY)[0]['color'],'灰色')
 
+    def test_rate_uses_field_result_and_excludes_execution_anomalies(self):
+        for second in range(9):
+            self.store.save(self.form(f'10:00:{second:02}','05'))
+        self.store.save(self.form('10:01:00','09',outcome='放置失败',quality='未到位',issue='放偏'))
+        self.store.save(self.form('10:02:00','09',outcome='放置失败',quality='未到位',issue='抓取失败'))
+        self.store.save(self.form('10:03:00','09',outcome='异常',quality='未到位',issue='手动停止'))
+        rows = self.store.rows(DAY)
+        totals = metrics(rows)
+        self.assertEqual(totals['到位率'], '9/11 · 81.82%')
+        self.assertEqual((totals['放置成功'],totals['放置失败'],totals['执行异常']), (9,2,1))
+        self.assertEqual(len(filtered(rows,{'mode':'放置错误'})),1)
+        self.assertEqual(rows[-2]['quality'],'未放置')
+        self.assertEqual(rows[-1]['outcome'],'执行异常')
+
     def test_historical_records(self):
         original=Path(__file__).resolve().parents[2]/'data'/'原始数据'
         if not (original/DAY).is_dir():
@@ -300,7 +314,8 @@ class Verification(unittest.TestCase):
         self.store.ingest(DAY,records)
         rows=self.store.rows(DAY)
         self.assertEqual(len(filtered(rows,{'mode':'机器人放置失败'})),2)
-        self.assertEqual(len(filtered(rows,{'mode':'执行异常'})),6)
+        self.assertEqual(len(filtered(rows,{'mode':'执行异常'})),0)
+        self.assertEqual(len(filtered(rows,{'mode':'机器人抓放失败'})),6)
         self.assertFalse(filtered(rows,{'mode':'放置错误'}))
         self.assertEqual(metrics(rows)['待确认'],125)
 

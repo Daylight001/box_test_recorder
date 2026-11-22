@@ -16,7 +16,8 @@ ROBOT_ROOT = '/home/fiveages/Project/FiveAges/upper-manager/modules/grasp_and_pl
 COLORS = ('黄色', '蓝色', '灰色', '未知')
 PICK_METHODS = ('双臂直抓', '侧拉式抓')
 PLACE_METHODS = ('双臂直放', '侧推式放')
-OUTCOMES = ('待确认', '放置成功', '放置失败', '异常')
+OUTCOMES = ('待确认', '放置成功', '放置失败', '执行异常')
+FAILURE_REASONS = ('抓取失败', '放偏', '其它')
 QUALITY = ('未确认', '到位', '未到位', '未放置')
 ISSUES = ('放偏', '放错格', '抓取失败', '放置中断', '目标位置占用', '感知／定位异常', '放置后执行异常', '手动停止', '其他')
 DIRECTIONS = ('前', '后', '左', '右', '多方向', '方向未记录')
@@ -281,6 +282,10 @@ class Store:
         for k in ('pick_slot', 'place_slot'):
             if fields[k] and not SLOT.fullmatch(fields[k]):
                 raise ValueError('格位使用行-列-层，例如 1-2-3')
+        if fields['outcome'] == '异常':
+            fields['outcome'] = '执行异常'
+        if fields['issue']=='抓取失败' and fields['outcome']=='放置失败':
+            fields['quality'] = '未放置'
         if fields['outcome'] not in OUTCOMES or fields['quality'] not in QUALITY:
             raise ValueError('请选择现场结果和到位判定')
         fields['color'] = color_name(fields['color']) or '未知'
@@ -291,7 +296,7 @@ class Store:
             raise ValueError('放置失败请选择未到位或未放置')
         if fields['issue'] in ('放偏', '放错格') and fields['outcome'] != '待确认' and fields['quality'] != '未到位':
             raise ValueError('放偏或放错格对应现场未到位')
-        if fields['outcome'] not in ('待确认', '异常') and not all(fields[k] for k in ('pick_slot', 'place_slot')):
+        if fields['outcome'] not in ('待确认', '执行异常') and not all(fields[k] for k in ('pick_slot', 'place_slot')):
             raise ValueError('请填写取箱、放箱位置')
         fields = {k: v[:4000] if k in ('description', 'notes') else v[:100] for k, v in fields.items()}
         fields.update(occurred=occurred, edited=1)
@@ -324,6 +329,8 @@ class Store:
                 images[item['record_id']].append(dict(item))
         for row in rows:
             row['evidence'] = images[row['id']]
+            if row['outcome'] == '异常':
+                row['outcome'] = '执行异常'
             row['occurred'] = capture_time(day,row['source']) or row['occurred']
             for legacy in ('pallet','actual_slot','occupancy','incident'):
                 del row[legacy]
@@ -391,15 +398,15 @@ def candidates(rows, row):
 
 
 FILTERS = ('task_number', 'color', 'phase_id', 'issue', 'pick_method', 'place_method', 'mode')
-MODES = ('放置错误', '待确认', '机器人放置失败', '执行异常')
+MODES = ('放置错误', '放置失败', '待确认', '机器人放置失败', '机器人抓放失败', '执行异常')
 
 
 def is_error(row):
-    return row['outcome'] != '待确认' and row['quality'] == '未到位'
+    return row['outcome'] == '放置失败' and row['quality'] == '未到位'
 
 
 def execution_anomaly(row):
-    return row['outcome'] == '异常' or '失败' in (row['pick_status'], row['place_status'])
+    return row['outcome'] in ('执行异常','异常')
 
 
 def filtered(rows, query):
@@ -407,7 +414,8 @@ def filtered(rows, query):
         if query.get(key):
             wanted = '' if query[key] == '__empty__' else str(query[key])
             rows = [r for r in rows if str(r[key]) == wanted]
-    predicate = {'放置错误': is_error, '待确认': lambda r: r['outcome'] == '待确认',
+    predicate = {'放置错误': is_error, '放置失败': lambda r: r['outcome'] == '放置失败',
+                 '机器人抓放失败': lambda r: '失败' in (r['pick_status'],r['place_status']), '待确认': lambda r: r['outcome'] == '待确认',
                  '机器人放置失败': lambda r: r['place_status'] == '失败', '执行异常': execution_anomaly}.get(query.get('mode'))
     return [r for r in rows if predicate(r)] if predicate else rows
 
@@ -416,11 +424,14 @@ def metrics(rows):
     confirmed = [r for r in rows if r['outcome'] != '待确认']
     ok = sum(r['quality'] == '到位' for r in confirmed)
     bad = sum(r['quality'] == '未到位' for r in confirmed)
-    return {'总记录': len(rows), '待确认': len(rows)-len(confirmed), '抓取成功': sum(r['pick_status']=='成功' for r in rows),
+    success = sum(r['outcome']=='放置成功' for r in rows)
+    failed = sum(r['outcome']=='放置失败' for r in rows)
+    decided = success + failed
+    return {'放置成功':success, '放置失败':failed, '总记录': len(rows), '待确认': len(rows)-len(confirmed), '抓取成功': sum(r['pick_status']=='成功' for r in rows),
             '抓取失败': sum(r['pick_status']=='失败' for r in rows), '已放置': ok+bad,
             '到位': ok, '未到位': bad, '未放置': sum(r['quality']=='未放置' for r in confirmed),
             '执行异常': sum(execution_anomaly(r) for r in rows), '放置错误': sum(is_error(r) for r in rows),
-            '到位率': f'{ok}/{ok+bad} · {ok/(ok+bad):.2%}' if ok+bad else '0/0 · —'}
+            '到位率': f'{success}/{decided} · {success/decided:.2%}' if decided else '0/0 · —'}
 
 
 GROUPS = {'任务': ('task_number',), '阶段': ('phase',), '拆垛方式': ('pick_method',), '码垛方式': ('place_method',),

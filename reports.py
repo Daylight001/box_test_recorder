@@ -23,7 +23,7 @@ COLUMNS = {'seq':'序号', 'id':'记录 ID', 'occurred':'测试时间', 'task_nu
            'pick_slot':'取箱格位', 'place_slot':'放箱格位',
            'phase':'阶段', 'conditions':'阶段条件', 'pick_method':'拆垛方式', 'place_method':'码垛方式',
            'color':'当前箱色', 'lower_report':'下层箱色',
-           'outcome':'现场结果', 'quality':'到位判定', 'issue':'异常类型', 'direction':'偏移方向',
+           'outcome':'现场结果', 'quality':'到位判定', 'issue':'失败原因／异常类型', 'direction':'偏移方向',
            'pick_status':'机器抓取', 'place_status':'机器放置', 'robot_pick_code':'抓取错误码', 'robot_place_code':'放置错误码',
            'robot_message':'机器说明', 'description':'异常说明', 'notes':'备注', 'source':'机器人执行目录',
            'source_time':'JSON 开始时间', 'source_warning':'来源提示', 'job_id':'机器人作业 ID', 'attachment_count':'图片数'}
@@ -142,9 +142,9 @@ def pdf(store, day, rows, query, evidence):
     story = [p('搬箱稳定性测试报告','title'), p(f'{day}　｜　{scope}','muted'), Spacer(1,13),
              p(f"放置到位率 {stats['到位率']}。共 {stats['总记录']} 条，待确认 {stats['待确认']} 条，"
                f"放置错误 {stats['放置错误']} 次，执行异常 {stats['执行异常']} 次。"),
-             p('到位率按现场确认的到位次数除以已判定到位或未到位的次数。待确认及未放置不计入该分母。','muted'),
-             p('结果汇总','heading'), table(['抓取成功','抓取失败','已放置','到位','未到位','未放置','异常'],
-                   [[stats[k] for k in ('抓取成功','抓取失败','已放置','到位','未到位','未放置','执行异常')]], [72]*7),
+             p('放置到位率＝放置成功次数÷（放置成功次数＋放置失败次数）。执行异常和待确认不计入分母。','muted'),
+             p('结果汇总','heading'), table(['抓取成功','抓取失败','已放置','放置成功','放置失败','未放置','执行异常'],
+                   [[stats[k] for k in ('抓取成功','抓取失败','已放置','放置成功','放置失败','未放置','执行异常')]], [72]*7),
              p('测试阶段与条件','heading')]
     phases = sorted({(r['phase'],r['pick_method'],r['place_method'],r['conditions']) for r in rows})
     story.append(table(['阶段','拆垛方式','码垛方式','条件／版本'], phases, [86,103,103,212]) if phases else p('本范围无记录。'))
