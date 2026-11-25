@@ -195,9 +195,10 @@ def pdf(store, day, rows, query, evidence):
                  ([g[k] for k in ('dimension','group','总记录','抓取成功','已放置','放置错误','到位率')] for g in groups),
                  [102,111,40,57,48,56,90])]
     issues = anomalies(rows)
+    row_time = lambda r: r['occurred'][:19].replace('T', ' ') if ' 至 ' in day else r['occurred'][11:19]
     if issues:
         story += [p('异常明细','heading'), table(['序号／任务序号','时间／格位（行-列-层）','箱色／下层','现场结果与机器人信息'],
-                  ([f"{r['seq']} / {r['task_number'] or '—'}", f"{r['occurred'][11:19]}\n{r['pick_slot']} → {r['place_slot']}",
+                  ([f"{r['seq']} / {r['task_number'] or '—'}", f"{row_time(r)}\n{r['pick_slot']} → {r['place_slot']}",
                     f"{r['color']} / {r['lower_report']}",
                     pdf_issue_detail(r)] for r in issues),
                   [63,118,78,245])]
@@ -205,7 +206,7 @@ def pdf(store, day, rows, query, evidence):
     supplemental_rows = [r for r in rows if r['excluded'] and r['id'] not in issue_ids]
     if supplemental_rows:
         story += [p('未纳入正式统计的其他记录','heading'), table(['序号','时间／格位（行-列-层）','现场结果与机器人信息'],
-                  ([r['seq'], f"{r['occurred'][11:19]}\n{r['pick_slot']} → {r['place_slot']}",
+                  ([r['seq'], f"{row_time(r)}\n{r['pick_slot']} → {r['place_slot']}",
                     pdf_issue_detail(r) + (f"\n备注：{r['notes']}" if r['notes'] else '')] for r in supplemental_rows), [55,145,304])]
     photos = []
     for row, item in evidence:

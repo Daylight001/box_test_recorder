@@ -13,6 +13,7 @@ from threading import Event
 from time import monotonic, sleep
 
 from app import Application
+from delivery import Deliveries, MANIFEST, package, parse
 from connections import ConnectionSettings, Endpoint, SUPPORTED_PASSWORD_STORAGE
 from openpyxl import load_workbook
 from PIL import Image
@@ -536,6 +537,66 @@ class Verification(unittest.TestCase):
         self.assertEqual(metrics(self.store.rows(DAY))['调试执行异常'], 2)
         self.store.save({**legacy, 'record_usage':'formal'}, legacy_id)
         self.assertEqual(metrics(self.store.rows(DAY))['执行异常'], 2)
+
+    def test_materials_multi_day_round_trip_conflicts_and_late_photos(self):
+        next_day = '2026-11-20'
+        first = self.form('10:00:00', '05')
+        rid = self.store.save(first)
+        self.store.save({**self.form('10:00:00', '09', outcome='执行异常', issue='步骤超时',
+                                    record_usage='debug'), 'day':next_day, 'occurred':next_day+'T10:00:00'})
+        query = {'day':DAY,'end':next_day,'parts':'portable','label':'测试组 A'}
+        ext, _, exported = package(self.store, query)
+        self.assertEqual(ext,'zip')
+        self.assertEqual(package(self.store,{**query,'parts':'csv'})[0],'csv')
+        self.assertEqual(package(self.store,{**query,'parts':'pdf'})[0],'pdf')
+        xlsx = package(self.store,{**query,'parts':'xlsx'})[2]
+        self.assertEqual(load_workbook(io.BytesIO(xlsx))['测试明细'].max_row,3)
+        with self.assertRaisesRegex(ValueError,'阶段'):
+            package(self.store,{**query,'phase_id':'1'})
+        received = Deliveries(self.root/'receiver')
+        local = Store(self.root/'receiver-live')
+        preview = received.accept(exported,None,local)
+        self.assertEqual((preview['days'],preview['new'],received.list()),([DAY,next_day],2,[]))
+        with self.assertRaisesRegex(ValueError,'重新预览'):
+            received.accept(exported,'wrong',local)
+        applied = received.accept(exported,preview['token'],local)
+        key = applied['origin']
+        self.assertEqual(applied['new'],2)
+        self.assertFalse(local.rows(DAY))
+        self.assertEqual(received.records({**query,'dataset':key})['stats']['到位率'],'1/1 · 100.00%')
+        self.assertEqual(received.records({**query,'dataset':key,'omit_debug':'1'})['stats']['总记录'],1)
+        self.assertEqual(received.accept(exported,None,local)['duplicates'],2)
+        image = io.BytesIO()
+        Image.new('RGB',(32,32),'yellow').save(image,'PNG')
+        save_image(self.store,rid,image.getvalue(),'现场取证','现场')
+        _,_,with_photo = package(self.store,{**query,'parts':'xlsx,csv,pdf,photos,portable','all_photos':'1'})
+        with zipfile.ZipFile(io.BytesIO(with_photo)) as archive:
+            self.assertTrue({MANIFEST,'测试记录.xlsx','测试明细.csv','测试报告.pdf','图片清单.csv'} <= set(archive.namelist()))
+        image_preview = received.accept(with_photo,None,local)
+        self.assertEqual((image_preview['duplicates'],image_preview['photos']),(2,1))
+        received.accept(with_photo,image_preview['token'],local)
+        row = received.store(key).rows(DAY)[0]
+        self.assertEqual(len(row['evidence']),1)
+        self.assertEqual((received.store(key).images / row['evidence'][0]['file']).read_bytes(),image.getvalue())
+        self.store.save({**first,'outcome':'放置失败','issue':'放偏'},rid)
+        _,_,changed = package(self.store,query)
+        review = received.accept(changed,None,local)
+        self.assertEqual(review['conflicts'],1)
+        self.assertIn('已有：放置到位；来件：放置未到位',review['examples'][0])
+        received.accept(changed,review['token'],local)
+        self.assertEqual(received.store(key).rows(DAY)[0]['outcome'],'放置成功')
+        _,_,round_trip = package(received.store(key),query,source=key)
+        self.assertEqual(parse(round_trip)[0]['origin'],key)
+        with self.assertRaisesRegex(ValueError,'无需再次导入'):
+            received.accept(exported,None,self.store)
+
+    def test_materials_rejects_read_only_and_invalid_zip(self):
+        self.store.save(self.form('10:00:00','05'))
+        _,_,bundle = package(self.store,{'day':DAY,'parts':'csv,pdf'})
+        with self.assertRaisesRegex(ValueError,'没有可导入数据'):
+            parse(bundle)
+        with self.assertRaisesRegex(ValueError,'已损坏'):
+            parse(b'not a zip')
 
     def test_historical_records(self):
         original=Path(__file__).resolve().parents[2]/'data'/'原始数据'

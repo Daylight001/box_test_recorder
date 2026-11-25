@@ -459,7 +459,7 @@ def filtered(rows, query):
                 rows = [r for r in rows if route_label(r) == wanted]
             else:
                 rows = [r for r in rows if str(r[key]) == wanted]
-    predicate = {'放置错误': is_error, '放置失败': lambda r: r['outcome'] == '放置失败',
+    predicate = {'放置成功': lambda r: r['outcome'] == '放置成功', '放置错误': is_error, '放置失败': lambda r: r['outcome'] == '放置失败',
                  '机器人抓放失败': lambda r: '失败' in (r['pick_status'],r['place_status']), '待确认': lambda r: r['outcome'] == '待确认',
                  '机器人放置失败': lambda r: r['place_status'] == '失败', '执行异常': execution_anomaly}.get(query.get('mode'))
     return [r for r in rows if predicate(r)] if predicate else rows

@@ -22,6 +22,7 @@ from connections import ConnectionSettings, Endpoint
 from model import (DIRECTIONS, FAILURE_REASONS, FILTERS, ISSUES, MODES, OUTCOMES, PICK_METHODS, PLACE_METHODS,
                    Store, candidates, capture_time, day_string, filtered, is_error, metrics, now, route_label, summaries)
 from reports import BASE_MIME, build_export
+from delivery import MAX_UPLOAD, Deliveries, package, selection
 from robot_data import Jobs, LocalSource, RecordSync, download, fetch_photos, robot, robot_snapshot, save_image, photo_color_hint
 
 STATIC = Path(__file__).resolve().parent / 'static'
@@ -108,6 +109,8 @@ class Application:
         self.home = home.resolve()
         self.replay = LocalSource(replay_root) if replay_root else None
         self.jobs = Jobs()
+        self.deliveries = Deliveries(home.resolve())
+        self.delivery_lock = threading.Lock()
         self.connection = ConnectionSettings(self.home)
         self.connection_lock = threading.RLock()
         self.folder_lock = threading.Lock()
@@ -130,6 +133,14 @@ class Application:
     def get(self, path, query):
         if path == '/api/health':
             return {'service':'box-test-recorder','replay':bool(self.replay)}
+        if path == '/api/delivery-sources':
+            return {'sources': self.deliveries.list()}
+        if path == '/api/delivery-records':
+            return self.deliveries.records(query)
+        if path == '/api/delivery-preview':
+            store = self.deliveries.store(query['dataset']) if query.get('dataset') else self.store
+            _, _, rows = selection(store,query)
+            return {'stats':metrics(rows)}
         day = day_string(query.get('day') or date.today().isoformat())
         if path == '/api/state':
             periods = self.store.setup(day)
@@ -351,10 +362,13 @@ class Handler(BaseHTTPRequestHandler):
             query = {k:v[-1] for k,v in parse_qs(split.query).items()}
             if write:
                 size = int(self.headers.get('Content-Length',0))
-                limit = 15_000_000 if path == '/api/upload' else 100_000
+                limit = MAX_UPLOAD if path == '/api/import-delivery' else 15_000_000 if path == '/api/upload' else 100_000
                 if not 0 < size <= limit:
                     raise ValueError('请求大小超出限制')
                 body = self.rfile.read(size)
+                if path == '/api/import-delivery':
+                    with app.delivery_lock:
+                        return self.reply(app.deliveries.accept(body,query.get('confirm'),app.store))
                 if path == '/api/upload':
                     with app.connection_lock:
                         if query.get('profile') and query['profile'] != app.connection.endpoint.key:
@@ -369,11 +383,17 @@ class Handler(BaseHTTPRequestHandler):
                 mime = 'text/javascript' if path.endswith('.js') else 'text/css'
                 return self.reply((STATIC/path[1:]).read_bytes(),content_type=mime+'; charset=utf-8')
             if path.startswith('/image/'):
-                image = app.store.image(int(path.rsplit('/',1)[-1]))
+                store = app.deliveries.store(query['dataset']) if query.get('dataset') else app.store
+                image = store.image(int(path.rsplit('/',1)[-1]))
                 if image:
-                    file = app.store.images/image['file']
+                    file = store.images/image['file']
                     return self.reply(file.read_bytes(),content_type=mimetypes.guess_type(file)[0] or 'application/octet-stream')
                 raise FileNotFoundError
+            if path == '/export/materials':
+                source = query.get('dataset')
+                store = app.deliveries.store(source) if source else app.store
+                ext, scope, data = package(store, query, source)
+                return self.reply(data,content_type=BASE_MIME[ext],filename=f'搬箱测试_{scope}.{ext}')
             if path.startswith('/export/'):
                 format_ = path.rsplit('/',1)[-1]
                 if format_ not in BASE_MIME:

@@ -445,8 +445,18 @@ async function scanDay(manual=false) {
 }
 const downloadOutcomes = {failures:'放置失败',anomalies:'执行异常'};
 const rawScope = () => document.querySelector('[name="raw-scope"]:checked').value;
-const reportFormat = () => document.querySelector('[name="report-format"]:checked').value;
-const formatNames = {xlsx:'Excel',csv:'CSV',pdf:'PDF',zip:'证据包 ZIP'};
+const reportMode = () => document.querySelector('[name="report-format"]:checked').value;
+const materialPresets = {xlsx:['xlsx'],csv:['csv'],pdf:['pdf'],zip:['xlsx','csv','pdf','photos','portable']};
+const materialDescriptions = {xlsx:'测试明细、统计汇总和异常明细。',csv:'测试明细，便于脚本读取和跨日合并。',
+  pdf:'适合直接阅读和分享，可附报告照片。',zip:'包含 Excel、CSV、PDF、全部已保存照片及可导入数据。',custom:'按需选择文件；多项打包成一个 ZIP。'};
+let optionalPortable = false;
+function materialParts() {
+  const mode = reportMode();
+  const files = mode==='custom' ? [...document.querySelectorAll('[name="material-part"]:checked')].map(input=>input.value) : materialPresets[mode];
+  return mode!=='zip' && optionalPortable ? [...files,'portable'] : files;
+}
+const outcomeModes = {'放置未到位':'放置错误','执行异常':'执行异常','待确认':'待确认'};
+const formatNames = {xlsx:'Excel',csv:'CSV',pdf:'PDF',zip:'测试资料包 ZIP'};
 const timeFilter = () => [$('remote-start').value,$('remote-end').value];
 const invalidTime = () => { const [start,end] = timeFilter(); return Boolean(start && end && start>end); };
 
@@ -460,8 +470,8 @@ function clearCatalog() {
 function openDelivery() {
   if (!$('remote-day').value) $('remote-day').value = day();
   if (!$('report-day').value) $('report-day').value = day();
-  if (state.replay || state.ssh_configured) void loadCatalog();
-  updateReport();
+  if (!$('report-end').value) $('report-end').value = $('report-day').value;
+  void refreshDeliverySources().then(updateReport).catch(error=>notice(error.message,true,'delivery-import-note'));
 }
 
 async function loadCatalog() {
@@ -568,55 +578,144 @@ async function pickFolder(path) {
 
 function reportFilters() {
   const scope = $('report-scope').value;
-  const selection = scope==='errors' ? {mode:'放置错误'} : scope==='filtered' ? filters() : {};
-  if ($('report-omit-debug').checked) selection.omit_debug = '1';
-  selection.include_excluded = '1';
-  if ($('report-day').value!==day()) delete selection.phase_id;
-  return selection;
+  const source = $('delivery-source').value;
+  const query = scope==='errors' ? {mode:'放置错误'} : scope==='anomalies' ? {mode:'执行异常'}
+    : scope==='filtered' && !source ? filters() : {};
+  if ($('report-omit-debug').checked) query.omit_debug = '1';
+  if (source || $('report-day').value!==day() || $('report-end').value!==day()) delete query.phase_id;
+  return query;
+}
+
+const deliveryQuery = () => new URLSearchParams({day:$('report-day').value,end:$('report-end').value,
+  dataset:$('delivery-source').value,...reportFilters()});
+
+async function refreshDeliverySources(selected = $('delivery-source').value) {
+  const {sources} = await api('/api/delivery-sources');
+  const labels = sources.map(s=>[s.id,`${s.label} · ${s.id.slice(0,6)}`]);
+  selectOptions($('delivery-source'), [['','本机测试台账'],...labels], null,selected);
+}
+
+async function renderReceived(query, ticket) {
+  const display = $('received-records');
+  const dataset = query.get('dataset');
+  display.hidden = !dataset;
+  if (!dataset) return;
+  const result = $('received-outcome').value;
+  const usage = $('received-usage').value;
+  if (result && $('report-scope').value==='all' && result!=='放置到位') query.set('mode',outcomeModes[result]);
+  if ($('report-scope').value==='all' && result==='放置到位') query.set('mode','放置成功');
+  if (usage) query.set('record_usage',usage);
+  const {stats,rows} = await api(`/api/delivery-records?${query}`);
+  if (ticket!==reportRequest) return;
+  $('received-summary').textContent = `当前查看 ${stats['总记录']} 条 · 正式放置到位率 ${stats['到位率']} · 执行异常 ${stats['执行异常合计']} 条`;
+  $('received-rows').innerHTML = rows.map(r=>`<tr><td>${html(r.occurred.slice(0,19).replace('T',' '))}<br><small>原序号 ${html(r.seq)} · 任务 ${html(r.task_number || '—')}</small></td>
+    <td>${html(r.pick_slot || '—')} → ${html(r.place_slot || '—')}<br><small>${html(r.phase)} · ${html(r.color)}／${html(r.lower_report)}</small></td>
+    <td>${html(outcomeLabel(r.outcome))}<br><small>${html(usageLabels[r.record_usage])}${r.issue ? ` · ${html(r.issue)}` : ''}</small></td>
+    <td><details><summary>查看详情${r.evidence.length ? ` · ${r.evidence.length} 张照片` : ''}</summary><p>${html(r.robot_message || '无机器人日志')}</p>
+    <p>${html(r.pick_method)} · ${html(r.place_method)} · ${html(r.pick_status)}／${html(r.place_status)}</p>
+    ${r.description ? `<p>说明：${html(r.description)}</p>` : ''}${r.notes ? `<p>备注：${html(r.notes)}</p>` : ''}
+    ${r.source ? `<p>源记录：${html(r.source)}</p>` : ''}${r.evidence.map(photo=>`<a href="/image/${photo.id}?dataset=${dataset}" target="_blank" rel="noopener">${html(photo.label || '查看照片')}</a>`).join(' · ')}</details></td></tr>`).join('')
+    || '<tr><td colspan="4">没有匹配的记录。</td></tr>';
 }
 
 async function updateReport() {
-  const selectedDay = $('report-day').value;
-  const format = reportFormat();
-  $('report-photos').hidden = !['pdf','zip'].includes(format);
-  $('report-export').textContent = `导出 ${formatNames[format]}`;
-  $('report-export').disabled = true;
-  $('report-omit-debug').disabled = !state.options.record_usage;
-  $('report-summary').textContent = selectedDay ? '正在核对本地记录…' : '';
-  $('report-scope').querySelector('[value="filtered"]').disabled = selectedDay!==day();
-  if (selectedDay!==day() && $('report-scope').value==='filtered') $('report-scope').value='all';
-  if (!selectedDay) { $('report-summary').textContent = ''; return; }
+  const parts = materialParts();
+  const source = $('delivery-source').value;
+  const button = $('report-export');
   const ticket = ++reportRequest;
+  const summary = $('report-summary');
+  const mode = reportMode();
+  const complete = mode==='zip';
+  $('material-parts').hidden = mode!=='custom';
+  $('material-format-note').textContent = materialDescriptions[mode];
+  $('report-photos').hidden = complete || !parts.some(p=>p==='pdf' || p==='photos');
+  $('material-portable').checked = complete || optionalPortable;
+  $('material-portable').disabled = complete;
+  $('material-portable-note').textContent = complete
+    ? '测试资料包固定包含可导入数据，收到 ZIP 的同事可直接导入。'
+    : '勾选后导出 ZIP，同事可在工具里加载、筛选和统计。';
+  $('delivery-label-wrap').hidden = !parts.includes('portable') || !!source;
+  $('photo-policy').querySelector('[value="selected"]').disabled = !!source;
+  if (source && $('photo-policy').value==='selected') $('photo-policy').value = 'default';
+  $('selection-count').hidden = $('photo-policy').value!=='selected';
+  $('received-outcome').disabled = $('report-scope').value!=='all';
+  const filteredOption = $('report-scope').querySelector('[value="filtered"]');
+  filteredOption.disabled = !!source;
+  if (source && $('report-scope').value==='filtered') $('report-scope').value = 'all';
+  const single = parts.length===1 && ['xlsx','pdf','csv'].includes(parts[0]);
+  button.textContent = complete ? '导出测试资料包' : single ? `导出 ${formatNames[parts[0]]}` : '导出测试资料 ZIP';
+  button.disabled = true;
+  $('received-records').hidden = true;
+  if (!$('report-day').value || !$('report-end').value) { summary.textContent = '请选择开始和结束日期。'; return; }
+  summary.textContent = '正在核对记录…';
   try {
-    const result = await api(`/api/state?${new URLSearchParams({day:selectedDay,...reportFilters()})}`);
-    if (ticket!==reportRequest || selectedDay!==$('report-day').value || result.profile!==state.profile) return;
-    $('report-export').disabled = !result.stats['总记录'];
-    const stats = result.stats;
-    $('report-summary').textContent = state.options.record_usage
-      ? `将导出 ${stats['总记录']} 条 · 正式测试 ${stats['纳入统计']} 条 · 调试 ${stats['调试记录']} 条 · 历史排除待核实 ${stats['历史排除']} 条`
-      : `将导出 ${stats['总记录']} 条 · 当前服务需重启以启用新版报告`;
+    const query = deliveryQuery();
+    const {stats} = await api(`/api/delivery-preview?${query}`);
+    if (ticket!==reportRequest) return;
+    button.disabled = !parts.length || !stats['总记录'];
+    summary.textContent = `范围内 ${stats['总记录']} 条 · 正式测试 ${stats['纳入统计']} 条 · 调试 ${stats['调试记录']} 条 · 历史排除待核实 ${stats['历史排除']} 条`;
+    await renderReceived(query,ticket);
   } catch (error) {
-    if (ticket===reportRequest) $('report-summary').textContent = error.message;
+    if (ticket===reportRequest) summary.textContent = error.message;
   }
 }
 
 async function exportFile() {
-  const format = reportFormat();
-  const reportDay = $('report-day').value;
-  const selection = reportFilters();
-  const photo = $('photo-policy').value;
-  if (photo==='selected') selection.images = [...selectedPhotos].join(',') || ',';
-  if (photo==='none') selection.images = ',';
+  const parts = materialParts();
+  const query = deliveryQuery();
+  query.set('parts',parts.join(','));
+  const source = $('delivery-source');
+  const label = source.value ? source.selectedOptions[0].textContent.replace(/ · [a-f0-9]{6}$/,'') : $('delivery-label').value;
+  query.set('label',label);
+  const photo = reportMode()==='zip' ? 'all' : $('photo-policy').value;
+  if (photo==='all') query.set('all_photos','1');
+  if (photo==='selected') query.set('images',[...selectedPhotos].join(',') || ',');
+  if (photo==='none') query.set('images',',');
   const button = $('report-export');
   button.disabled = true;
   try {
-    const response = await request(`/export/${format}?${new URLSearchParams({day:reportDay,...selection})}`);
+    const response = await request(`/export/materials?${query}`);
+    const name = /filename\*=UTF-8''([^;]+)/i.exec(response.headers.get('Content-Disposition') || '');
     const link = document.createElement('a');
     link.href = URL.createObjectURL(await response.blob());
-    link.download = `搬箱测试_${reportDay}.${format}`;
+    link.download = name ? decodeURIComponent(name[1]) : '搬箱测试资料';
     link.click();
     setTimeout(()=>URL.revokeObjectURL(link.href),1000);
-  } finally { button.disabled = false; }
+  } finally { void updateReport(); }
+}
+
+let pendingDelivery = null;
+async function inspectDelivery() {
+  const input = $('delivery-file');
+  const file = input.files[0];
+  if (!file) return;
+  input.value = '';
+  if (file.size>64*1024*1024) throw new Error('交接包超过 64 MiB，请分批导出');
+  notice('正在校验交接包…',false,'delivery-import-note');
+  const r = await api('/api/import-delivery',file,true);
+  pendingDelivery = {file,r};
+  $('delivery-review-source').textContent = `${r.label} · ${r.days[0]}${r.days.length>1 ? ` 至 ${r.days.at(-1)}` : ''}`;
+  $('delivery-review-counts').textContent = `共 ${r.total} 条记录、${r.photos} 张照片 · 新增 ${r.new} · 重复 ${r.duplicates} · 冲突 ${r.conflicts}`;
+  $('delivery-review-overlap').textContent = r.overlap ? `${r.overlap} 条的执行目录与当前本机台账相同；两边仍分开统计。` : '';
+  $('delivery-review-conflicts').innerHTML = r.examples.map(text=>`<li>${html(text)}</li>`).join('');
+  $('delivery-review').returnValue = '';
+  $('delivery-review').showModal();
+  notice('',false,'delivery-import-note');
+}
+
+async function finishDelivery() {
+  const pending = pendingDelivery;
+  pendingDelivery = null;
+  if (!pending || $('delivery-review').returnValue!=='confirm') return;
+  const r = await api(`/api/import-delivery?${new URLSearchParams({confirm:pending.r.token})}`,pending.file,true);
+  await refreshDeliverySources(r.origin);
+  $('report-day').value = r.days[0];
+  $('report-end').value = r.days.at(-1);
+  $('report-scope').value = 'all';
+  $('report-omit-debug').checked = false;
+  $('received-outcome').value = $('received-usage').value = '';
+  await updateReport();
+  notice(`导入完成：新增 ${r.new} 条，重复 ${r.duplicates} 条，冲突 ${r.conflicts} 条未覆盖。`,false,'delivery-import-note');
 }
 
 function openPeriod() {
@@ -727,9 +826,21 @@ $('choose-folder').onclick = guard(async()=>{
 $('folder-up').onclick = ()=>{ if (folder?.parent) void pickFolder(folder.parent); };
 $('folder-list').onclick = event=>{ const target=event.target.closest('[data-folder]'); if (target) void pickFolder(folder.folders[Number(target.dataset.folder)].path); };
 $('use-folder').onclick = ()=>{ $('destination').value=folder.path; $('folder-dialog').close(); };
-$('report-day').onchange = $('report-scope').onchange = $('report-omit-debug').onchange = updateReport;
-for (const radio of document.querySelectorAll('[name="report-format"]')) radio.onchange = updateReport;
-$('report-export').onclick = guard(exportFile);
+for (const id of ['report-end','report-scope','report-omit-debug','delivery-source','received-outcome','received-usage','photo-policy']) $(id).onchange = updateReport;
+$('report-day').onchange = () => {
+  if (!$('report-end').value || $('report-end').value < $('report-day').value) $('report-end').value = $('report-day').value;
+  void updateReport();
+};
+for (const input of document.querySelectorAll('[name="report-format"], [name="material-part"]')) input.onchange = updateReport;
+$('material-portable').onchange = event => {
+  optionalPortable = event.target.checked;
+  void updateReport();
+};
+$('report-export').onclick = guard(exportFile,'delivery-import-note');
+$('import-delivery').onclick = () => $('delivery-file').click();
+$('delivery-file').onchange = guard(inspectDelivery,'delivery-import-note');
+$('delivery-review').onclose = guard(finishDelivery,'delivery-import-note');
+$('raw-download').ontoggle = () => { if ($('raw-download').open && !catalog && (state?.replay || state?.ssh_configured)) void loadCatalog(); };
 $('phase-help').onclick = ()=>{
   $('phase-help-list').innerHTML = state.phases.map(phase=>`<div><time>${html(phase.started.slice(11,19))}</time><div><strong>${html(phase.name)}</strong><small>${html(phase.pick_method)} / ${html(phase.place_method)}</small>${phase.conditions?`<small>${html(phase.conditions)}</small>`:''}</div></div>`).join('');
   $('phase-help-dialog').showModal();
@@ -767,7 +878,7 @@ $('config-form').onsubmit = guard(async event=>{
     document.querySelectorAll('.filter').forEach(el=>el.value='');
     auto.checked = sessionStorage.getItem('box-auto-sync')!=='off';
     await load(); await scanDay(true);
-    if (viewName==='exports') { void loadCatalog(); void updateReport(); }
+    if (viewName==='exports') { if ($('raw-download').open) void loadCatalog(); void updateReport(); }
   } catch (error) {
     auto.checked = wasEnabled;
     throw error;
@@ -796,7 +907,7 @@ $('delete-connection').onclick = guard(async()=>{
       document.querySelectorAll('.filter').forEach(el=>el.value='');
       await load();
       syncStatus('等待连接机器人');
-      if (viewName==='exports') { void loadCatalog(); void updateReport(); }
+      if (viewName==='exports') { if ($('raw-download').open) void loadCatalog(); void updateReport(); }
     } else if (current) {
       auto.checked = wasEnabled;
     }
