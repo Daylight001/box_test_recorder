@@ -204,7 +204,7 @@ def pdf(store, day, rows, query, evidence):
     issue_ids = {r['id'] for r in issues}
     supplemental_rows = [r for r in rows if r['excluded'] and r['id'] not in issue_ids]
     if supplemental_rows:
-        story += [p('调试及历史排除补充记录','heading'), table(['序号','时间／格位（行-列-层）','现场结果与机器人信息'],
+        story += [p('未纳入正式统计的其他记录','heading'), table(['序号','时间／格位（行-列-层）','现场结果与机器人信息'],
                   ([r['seq'], f"{r['occurred'][11:19]}\n{r['pick_slot']} → {r['place_slot']}",
                     pdf_issue_detail(r) + (f"\n备注：{r['notes']}" if r['notes'] else '')] for r in supplemental_rows), [55,145,304])]
     photos = []

@@ -95,7 +95,7 @@ function render() {
   }
   $('record_usage').disabled = !opt.record_usage;
   const rate = state.all_totals['到位率'].split(' · ')[1];
-  $('kpis').innerHTML = `<div class="kpi lead"><span>正式测试放置到位率</span><strong>${html(rate)}</strong><small>放置到位次数 ÷（放置到位次数＋放置未到位次数），仅统计正式测试，执行异常和待确认不计入到位率。</small></div>`
+  $('kpis').innerHTML = `<div class="kpi lead"><span>正式测试放置到位率</span><strong>${html(rate)}</strong><small title="只算正式测试中已判定到位或未到位的记录">到位 ÷（到位＋未到位）</small></div>`
     + ['总记录','纳入统计','不计入统计','待确认','放置成功','放置失败',
       opt.record_usage ? '执行异常合计' : '执行异常'].map(key=>{
       if (key==='不计入统计') {
