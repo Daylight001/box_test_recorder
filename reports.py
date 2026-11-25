@@ -17,13 +17,13 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont, TTFError
 from reportlab.platypus import Image as ReportImage, KeepTogether, LongTable, Paragraph, SimpleDocTemplate, Spacer, TableStyle
 
-from model import csv_data, execution_anomaly, metrics, outcome_label, summaries
+from model import RECORD_USAGES, csv_data, execution_anomaly, metrics, outcome_label, summaries
 
 COLUMNS = {'seq':'序号', 'id':'记录 ID', 'occurred':'测试时间', 'task_number':'任务序号', 'task_id':'机器人任务 ID',
            'pick_slot':'取箱格位（行-列-层）', 'place_slot':'放箱格位（行-列-层）',
            'phase':'阶段', 'conditions':'阶段条件', 'pick_method':'拆垛方式', 'place_method':'码垛方式',
            'color':'当前箱色', 'lower_report':'下层箱色',
-           'outcome':'现场结果', 'issue':'失败原因／异常类型', 'direction':'偏移方向',
+           'outcome':'现场结果', 'record_usage':'记录用途', 'issue':'失败原因／异常类型', 'direction':'偏移方向',
            'pick_status':'机器人日志状态（抓）', 'place_status':'机器人日志状态（放）', 'robot_pick_code':'抓取错误码', 'robot_place_code':'放置错误码',
            'robot_message':'机器人日志', 'description':'异常说明', 'notes':'备注', 'source':'机器人执行目录',
            'source_time':'JSON 开始时间', 'source_warning':'来源提示', 'job_id':'机器人作业 ID', 'attachment_count':'图片数'}
@@ -41,6 +41,8 @@ def detail(rows, csv_format=False):
             value = len(row['evidence']) if key == 'attachment_count' else row[key]
             if key == 'outcome':
                 value = outcome_label(value)
+            if key == 'record_usage':
+                value = RECORD_USAGES[value]
             if csv_format and key in COORDINATE_COLUMNS and value:
                 # CSV has no column types. A nonbreaking hyphen prevents Excel date coercion.
                 value = value.replace('-', '\u2011')
@@ -81,7 +83,9 @@ def excel(rows):
     totals = [{'dimension':'整体','group':'当前范围', **stats}, *summaries(rows)]
     # The legacy placement-error count now equals the placement-failure count.
     stat_keys = [key for key in stats if key != '放置错误']
-    headers = ['维度', '组别（格位按行-列-层）', *(outcome_label(key) for key in stat_keys)]
+    stat_labels = {'到位率': '正式测试放置到位率', '执行异常': '正式测试执行异常',
+                   '纳入统计': '正式测试记录', '不计入统计': '调试及历史排除'}
+    headers = ['维度', '组别（格位按行-列-层）', *(stat_labels.get(key, outcome_label(key)) for key in stat_keys)]
     table_sheet(wb.create_sheet('统计汇总'), headers,
                 ([x['dimension'],x['group'],*(x[k] for k in stat_keys)] for x in totals))
     table_sheet(wb.create_sheet('异常明细'), list(COLUMNS.values()), detail(anomalies(rows)))
@@ -127,6 +131,7 @@ def pdf_issue_detail(row):
         if status or code:
             machine.append(f'{label}{status or "未知"}' + (f'（{code}）' if code else ''))
     lines = [f'现场结果：{field_result}']
+    lines.append(f"记录用途：{RECORD_USAGES[row['record_usage']]}")
     if row['description']:
         lines.append(f"现场说明：{row['description']}")
     methods = ' · '.join(filter(None, (row['pick_method'], row['place_method'])))
@@ -164,16 +169,25 @@ def pdf(store, day, rows, query, evidence):
         return item
 
     stats = metrics(rows)
-    filter_labels = {**COLUMNS, 'phase_id':'阶段 ID', 'route':'取放路线（行-列-层）', 'mode':'结果筛选'}
-    scope = ' · '.join(f'{filter_labels.get(k,k)} {outcome_label(v) if k == 'mode' else v}' for k,v in query.items() if v) or '所选日期全部记录'
+    filter_labels = {**COLUMNS, 'phase_id':'阶段 ID', 'route':'取放路线（行-列-层）', 'mode':'结果筛选',
+                     'excluded':'统计范围'}
+    scope_values = {'excluded': {'0':'正式测试', '1':'调试及历史排除'}, 'record_usage': RECORD_USAGES}
+    scope_parts = [f'{filter_labels.get(k,k)} {scope_values.get(k, {}).get(v, outcome_label(v) if k == "mode" else v)}'
+                   for k,v in query.items() if v and k != 'omit_debug']
+    if query.get('omit_debug') == '1':
+        scope_parts.append('不含调试记录')
+    scope = ' · '.join(scope_parts) or '所选范围全部记录'
     story = [p('搬箱稳定性测试报告','title'), p(f'{day}　｜　{scope}','muted'), Spacer(1,13),
-             p(f"放置到位率 {stats['到位率']}。共 {stats['总记录']} 条，待确认 {stats['待确认']} 条，"
-               f"放置未到位 {stats['放置错误']} 次，执行异常 {stats['执行异常']} 次。"),
-             p('放置到位率＝放置到位次数÷（放置到位次数＋放置未到位次数）。执行异常和待确认不计入分母。','muted'),
-             p('结果汇总','heading'), table(['抓取成功','抓取失败','已放置','放置到位','放置未到位','未放置','执行异常'],
+             p(f"共 {stats['总记录']} 条（正式测试 {stats['纳入统计']} 条，调试 {stats['调试记录']} 条，"
+               f"历史排除待核实 {stats['历史排除']} 条）。"),
+             p(f"正式测试放置到位率 {stats['到位率']}。"),
+             p(f"执行异常合计 {stats['执行异常合计']} 条（正式测试 {stats['执行异常']} 条，"
+               f"调试 {stats['调试执行异常']} 条，历史排除待核实 {stats['历史排除执行异常']} 条）。"),
+             p('到位率按正式测试的到位次数÷（到位次数＋未到位次数）计算。执行异常和待确认不计入分母。','muted'),
+             p('正式测试结果汇总','heading'), table(['抓取成功','抓取失败','已放置','放置到位','放置未到位','未放置','执行异常'],
                    [[stats[k] for k in ('抓取成功','抓取失败','已放置','放置成功','放置失败','未放置','执行异常')]], [72]*7),
              p('测试阶段与条件','heading')]
-    phases = sorted({(r['phase'],r['pick_method'],r['place_method'],r['conditions']) for r in rows})
+    phases = sorted({(r['phase'],r['pick_method'],r['place_method'],r['conditions']) for r in rows if not r['excluded']})
     story.append(table(['阶段','拆垛方式','码垛方式','条件／版本'], phases, [86,103,103,212]) if phases else p('本范围无记录。'))
     groups = [g for g in summaries(rows) if g['dimension'] in ('取箱 → 放箱','阶段','当前箱色','问题类别')]
     if groups:
@@ -187,10 +201,16 @@ def pdf(store, day, rows, query, evidence):
                     f"{r['color']} / {r['lower_report']}",
                     pdf_issue_detail(r)] for r in issues),
                   [63,118,78,245])]
+    issue_ids = {r['id'] for r in issues}
+    supplemental_rows = [r for r in rows if r['excluded'] and r['id'] not in issue_ids]
+    if supplemental_rows:
+        story += [p('调试及历史排除补充记录','heading'), table(['序号','时间／格位（行-列-层）','现场结果与机器人信息'],
+                  ([r['seq'], f"{r['occurred'][11:19]}\n{r['pick_slot']} → {r['place_slot']}",
+                    pdf_issue_detail(r) + (f"\n备注：{r['notes']}" if r['notes'] else '')] for r in supplemental_rows), [55,145,304])]
     photos = []
     for row, item in evidence:
         task = f" · 任务 {row['task_number']}" if row['task_number'] else ''
-        caption = p(f"第 {row['seq']} 条{task} · 记录时间 {row['occurred'][:19].replace('T', ' ')}\n"
+        caption = p(f"第 {row['seq']} 条{task} · {RECORD_USAGES[row['record_usage']]} · 记录时间 {row['occurred'][:19].replace('T', ' ')}\n"
                     f"取箱 → 放箱（行-列-层）：{row['pick_slot'] or '未填写'} → {row['place_slot'] or '未填写'}\n"
                     f"当前箱色／下层箱色：{row['color']}／{row['lower_report']}", 'muted')
         try:

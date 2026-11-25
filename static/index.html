@@ -29,6 +29,7 @@
   <div id="notice" class="notice" aria-live="polite" hidden></div>
   <section class="kpis" aria-label="当天测试概况" id="kpis"></section>
   <section id="main-filters" class="filterbar" aria-label="记录筛选">
+    <label>记录用途<select id="record_usage" class="filter"><option value="">全部</option><option value="formal">正式测试</option><option value="debug">调试</option><option value="legacy">历史排除，待核实</option></select></label>
     <label>结果<select id="mode" class="filter"></select></label>
     <label>任务序号<select id="task_number" class="filter"></select></label>
     <label>取放路线<select id="route" class="filter"></select></label>
@@ -49,7 +50,7 @@
     </table><div class="empty" id="empty-records" hidden>当前范围没有记录。读取机器人记录，或手工新增一次测试。</div></div>
   </section>
   <section id="view-statistics" class="panel" hidden>
-    <div class="panel-head"><div><h2>分组统计</h2><div class="muted" id="stats-note"></div></div><label>统计维度<select id="dimension"></select></label></div>
+    <div class="panel-head"><div><h2>正式测试分组统计</h2><div class="muted" id="stats-note"></div></div><label>统计维度<select id="dimension"></select></label></div>
     <div class="table-wrap"><table><thead><tr><th>分组</th><th>记录数</th><th>抓取成功</th><th>已放置</th><th>放置未到位</th><th>执行异常</th><th>待确认</th><th>到位率</th><th></th></tr></thead><tbody id="groups"></tbody></table></div>
   </section>
   <section id="view-exports" class="delivery" hidden>
@@ -80,6 +81,7 @@
         <header><h3>记录与报告</h3><p class="muted">导出已经进入本机测试台账的记录。</p></header>
         <div class="delivery-body">
           <div class="delivery-fields report-fields"><label>报告日期<input type="date" id="report-day" required></label><label>报告范围<select id="report-scope"><option value="all">全天记录</option><option value="errors">放置未到位</option><option value="filtered">使用现场页筛选</option></select></label></div>
+          <label class="toggle"><input id="report-omit-debug" type="checkbox">不导出调试记录</label>
           <p id="report-summary" class="muted" role="status"></p>
           <fieldset class="format-picker"><legend>导出格式</legend>
             <label><input type="radio" name="report-format" value="xlsx" checked><span><strong>Excel</strong><small>测试明细、统计与异常表</small></span></label>
@@ -113,7 +115,14 @@
     <div id="machine-log-full"></div>
   </details>
   <section class="entry-first" aria-label="现场常填项">
-    <div class="field-block"><span class="priority-label">现场结果</span><div id="quick-results" class="actions"></div><select id="outcome" name="outcome" aria-label="现场结果" hidden></select></div>
+    <div class="field-block"><span class="priority-label">现场结果</span><div id="quick-results" class="actions"></div><select id="outcome" name="outcome" aria-label="现场结果" hidden></select>
+      <label id="debug-control" class="toggle exclusion-control"><input id="debug-record" type="checkbox" aria-labelledby="exclusion-label" aria-describedby="exclusion-tip"><span id="exclusion-label">标记为调试记录</span>
+        <span id="exclusion-tip" class="outcome-tip" role="tooltip">用于联调、试跑或问题复现。记录和日志照常保留，调试记录不参与正式测试的放置到位率计算。</span>
+      </label>
+      <label id="legacy-usage-control" hidden>记录用途<select id="legacy-usage">
+        <option value="legacy">历史排除，待核实</option><option value="debug">确认是调试记录</option><option value="formal">恢复为正式测试</option>
+      </select></label>
+    </div>
     <label class="priority-label">当前箱色<select name="color"></select></label>
     <label id="custom-color" hidden>新颜色名称<input name="color_custom" maxlength="24" placeholder="例如 红色"></label>
   </section>

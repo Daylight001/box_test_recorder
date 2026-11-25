@@ -868,7 +868,7 @@ def download(source, store, day, target_parent, rows, all_rows, query, progress,
     members.extend(m[-1] for m in manifest if m[-1])
     atomic_write(work / 'members.json', json.dumps({'files': members, 'directories': ['/'.join(p) for p in directories]},
                                                    ensure_ascii=False).encode())
-    waiting = sum(row['outcome'] == '待确认' for row in all_rows)
+    waiting = sum(row['outcome'] == '待确认' and not row.get('excluded') for row in all_rows)
     missing = sum(not row['source'] for row in selected) if rows is not None else 0
     return {'stage': '下载清单已保存', 'path': display_path(root), 'done': len(files), 'error_count': errors,
             'downloaded': transferred, 'reused': sum(r[2] == '已校验，跳过' for r in file_results),

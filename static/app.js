@@ -25,6 +25,7 @@ const options = (values, empty=null) => (empty === null ? '' : `<option value=""
   return `<option value="${html(key)}">${html(label)}</option>`;
 }).join('');
 const fields = name => editor.elements.namedItem(name);
+const usageLabels = {formal:'正式测试', debug:'调试', legacy:'历史排除，待核实'};
 const filters = () => Object.fromEntries([...document.querySelectorAll('.filter')].filter(el=>el.value).map(el=>[el.id,el.value]));
 const day = () => $('day').value;
 const params = extra => new URLSearchParams({day:day(), ...extra});
@@ -92,10 +93,19 @@ function render() {
     clearCatalog();
     $('remote-day-options').innerHTML = options([], '选择机器人日期');
   }
+  $('record_usage').disabled = !opt.record_usage;
   const rate = state.all_totals['到位率'].split(' · ')[1];
-  $('kpis').innerHTML = `<div class="kpi lead"><span>放置到位率</span><strong>${html(rate)}</strong><small>放置到位次数 ÷（放置到位次数＋放置未到位次数），执行异常和待确认不计入。</small></div>`
-    + ['总记录','待确认','放置成功','放置失败','执行异常'].map(key=>
-      `<div class="kpi"><span>${html(outcomeLabel(key))}</span><strong>${html(state.all_totals[key])}</strong></div>`).join('');
+  $('kpis').innerHTML = `<div class="kpi lead"><span>正式测试放置到位率</span><strong>${html(rate)}</strong><small>放置到位次数 ÷（放置到位次数＋放置未到位次数），仅统计正式测试，执行异常和待确认不计入到位率。</small></div>`
+    + ['总记录','纳入统计','不计入统计','待确认','放置成功','放置失败',
+      opt.record_usage ? '执行异常合计' : '执行异常'].map(key=>{
+      if (key==='不计入统计') {
+        const stats = state.all_totals;
+        const breakdown = opt.record_usage
+          ? ` title="${html(`调试 ${stats['调试记录']} 条 · 历史排除待核实 ${stats['历史排除']} 条`)}"` : '';
+        return `<div class="kpi"${breakdown}><span>未纳入正式统计</span><strong>${html(stats[key])}</strong></div>`;
+      }
+      return `<div class="kpi"><span>${html(key==='纳入统计' ? '正式测试记录' : outcomeLabel(key))}</span><strong>${html(state.all_totals[key])}</strong></div>`;
+    }).join('');
   $('record-count').textContent = `显示 ${state.rows.length} / ${state.all_totals['总记录']} 条`;
   selectOptions($('mode'),opt.modes.filter(mode=>mode!=='放置错误').map(mode=>[mode,outcomeLabel(mode)]),'全部');
   selectOptions($('task_number'),[...opt.task_numbers,['__empty__','未填写']],'全部');
@@ -113,7 +123,7 @@ function render() {
     return `<tr data-record="${r.id}" class="record-row"><td class="seq">${r.seq}</td><td class="time" title="${html(r.occurred)}">${html(r.occurred.slice(11,19))}</td><td><b class="task">${html(r.task_number || '—')}</b></td>
       <td class="slots">${html(r.pick_slot || '—')} <span>→</span> ${html(r.place_slot || '—')}</td>
       <td>${html(r.pick_method || '—')}</td><td>${html(r.place_method || '—')}</td><td>${html(r.color)}</td>
-      <td title="${html(title)}"><span class="tag ${style}">${html(outcomeLabel(r.outcome))}</span>${r.issue && r.outcome!=='待确认' ? ` <small>${html(r.issue)}</small>` : ''}</td>
+      <td title="${html(title)}"><span class="tag ${style}">${html(outcomeLabel(r.outcome))}</span>${r.excluded ? ` <span class="tag">${html(usageLabels[r.record_usage] || usageLabels.legacy)}</span>` : ''}${r.issue && r.outcome!=='待确认' ? ` <small>${html(r.issue)}</small>` : ''}</td>
       <td class="note">${html(r.pick_status)} / ${html(r.place_status)}</td><td class="note">${html(r.phase)}</td>
       <td><button class="record-link" aria-label="编辑第 ${r.seq} 条记录" title="编辑第 ${r.seq} 条记录">${r.outcome==='待确认'?'确认':'编辑'}</button></td></tr>`;
   }).join('');
@@ -123,7 +133,7 @@ function render() {
 
 function renderGroups() {
   const groups = state.groups.filter(g=>g.dimension===$('dimension').value);
-  $('stats-note').textContent = `当前范围 ${state.stats['总记录']} 条 · 到位率 ${state.stats['到位率']}`;
+  $('stats-note').textContent = `当前范围 ${state.stats['总记录']} 条 · 正式测试 ${state.stats['纳入统计']} 条 · 正式测试放置到位率 ${state.stats['到位率']}`;
   $('groups').innerHTML = groups.map((g,i)=>`<tr><td>${html(g.group)}</td>${['总记录','抓取成功','已放置','放置错误','执行异常','待确认','到位率'].map(k=>`<td>${html(g[k])}</td>`).join('')}<td><button data-group="${i}">查看明细</button></td></tr>`).join('');
 }
 
@@ -138,6 +148,7 @@ async function load() {
 
 function groupedFilter(index) {
   const group = state.groups.filter(g=>g.dimension===$('dimension').value)[index];
+  $('record_usage').value = 'formal';
   for (const [key,value] of Object.entries(group.values)) {
     const filter = $(key === 'phase' ? 'phase_id' : key);
     if (!filter) continue;
@@ -172,6 +183,13 @@ function fillEditor(payload={}) {
   $('time-source').textContent = row?.source ? '来自机器人执行目录' : '';
   $('record-details').open = !row?.source;
   fields('task_number').value = row?.task_number || '';
+  const legacyUsage = (row?.record_usage || (row?.excluded ? 'legacy' : 'formal'))==='legacy';
+  $('debug-control').hidden = legacyUsage;
+  $('debug-record').checked = row?.record_usage==='debug';
+  $('debug-record').disabled = !opt.record_usage;
+  $('legacy-usage-control').hidden = !legacyUsage;
+  $('legacy-usage').value = 'legacy';
+  $('legacy-usage').disabled = !opt.record_usage;
   selectOptions(fields('phase_id'),state.phases.map(x=>[x.id,x.name]),null,row?.phase_id||phase.id);
   selectOptions(fields('color'),[...opt.colors,['__custom__','添加新颜色…']],null,row?.color||'未知');
   fields('color_custom').value='';
@@ -550,9 +568,9 @@ async function pickFolder(path) {
 
 function reportFilters() {
   const scope = $('report-scope').value;
-  if (scope==='errors') return {mode:'放置错误'};
-  if (scope!=='filtered') return {};
-  const selection = filters();
+  const selection = scope==='errors' ? {mode:'放置错误'} : scope==='filtered' ? filters() : {};
+  if ($('report-omit-debug').checked) selection.omit_debug = '1';
+  selection.include_excluded = '1';
   if ($('report-day').value!==day()) delete selection.phase_id;
   return selection;
 }
@@ -563,6 +581,7 @@ async function updateReport() {
   $('report-photos').hidden = !['pdf','zip'].includes(format);
   $('report-export').textContent = `导出 ${formatNames[format]}`;
   $('report-export').disabled = true;
+  $('report-omit-debug').disabled = !state.options.record_usage;
   $('report-summary').textContent = selectedDay ? '正在核对本地记录…' : '';
   $('report-scope').querySelector('[value="filtered"]').disabled = selectedDay!==day();
   if (selectedDay!==day() && $('report-scope').value==='filtered') $('report-scope').value='all';
@@ -572,7 +591,10 @@ async function updateReport() {
     const result = await api(`/api/state?${new URLSearchParams({day:selectedDay,...reportFilters()})}`);
     if (ticket!==reportRequest || selectedDay!==$('report-day').value || result.profile!==state.profile) return;
     $('report-export').disabled = !result.stats['总记录'];
-    $('report-summary').textContent = `将导出 ${result.stats['总记录']} 条 · 其中放置未到位 ${result.stats['放置错误']} 条`;
+    const stats = result.stats;
+    $('report-summary').textContent = state.options.record_usage
+      ? `将导出 ${stats['总记录']} 条 · 正式测试 ${stats['纳入统计']} 条 · 调试 ${stats['调试记录']} 条 · 历史排除待核实 ${stats['历史排除']} 条`
+      : `将导出 ${stats['总记录']} 条 · 当前服务需重启以启用新版报告`;
   } catch (error) {
     if (ticket===reportRequest) $('report-summary').textContent = error.message;
   }
@@ -705,7 +727,7 @@ $('choose-folder').onclick = guard(async()=>{
 $('folder-up').onclick = ()=>{ if (folder?.parent) void pickFolder(folder.parent); };
 $('folder-list').onclick = event=>{ const target=event.target.closest('[data-folder]'); if (target) void pickFolder(folder.folders[Number(target.dataset.folder)].path); };
 $('use-folder').onclick = ()=>{ $('destination').value=folder.path; $('folder-dialog').close(); };
-$('report-day').onchange = $('report-scope').onchange = updateReport;
+$('report-day').onchange = $('report-scope').onchange = $('report-omit-debug').onchange = updateReport;
 for (const radio of document.querySelectorAll('[name="report-format"]')) radio.onchange = updateReport;
 $('report-export').onclick = guard(exportFile);
 $('phase-help').onclick = ()=>{
@@ -922,6 +944,10 @@ editor.onsubmit = guard(async event=>{
   renderPendingPhotos();
   try {
     const values=Object.fromEntries(new FormData(editor));
+    if (state.options.record_usage) {
+      values.record_usage = $('legacy-usage-control').hidden
+        ? ($('debug-record').checked ? 'debug' : 'formal') : $('legacy-usage').value;
+    }
     if (values.outcome==='放置失败') {
       values.issue = fields('failure_reason').dataset.original || values.failure_reason;
     } else if (values.outcome==='执行异常') values.issue ||= fields('issue').dataset.original;

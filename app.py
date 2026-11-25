@@ -138,6 +138,7 @@ class Application:
             return {'day':day,'now':now(),'robot':self.connection.endpoint.host,'replay':bool(self.replay),'ssh_configured':self.connection.password is not None,
                     'connection':self.connection.public(), 'profile':self.connection.endpoint.key,
                     'directory':str(Path.home() / 'Downloads'), 'options':{
+                        'record_usage':True,
                         'colors':self.store.colors(),'picks':PICK_METHODS,'places':PLACE_METHODS,'outcomes': OUTCOMES,
                         'issues':ISSUES,'failure_reasons':FAILURE_REASONS,'directions':DIRECTIONS,'modes':MODES,
                         'task_numbers':sorted({r['task_number'] for r in rows if r['task_number']}),

@@ -500,6 +500,43 @@ class Verification(unittest.TestCase):
         workbook = load_workbook(io.BytesIO(build_export('xlsx', self.store, DAY, rows, {})))
         self.assertIn(('取箱 → 放箱','1-1-3 → 1-2-2'), [row[:2] for row in workbook['统计汇总'].values])
 
+    def test_record_usage_preserves_legacy_exclusions_and_reports_all_anomalies(self):
+        formal = self.form('10:00:00', '05')
+        legacy = self.form('10:01:00', '09', outcome='执行异常', issue='手动停止', excluded=True)
+        debug = self.form('10:02:00', '09', outcome='执行异常', issue='步骤超时', record_usage='debug')
+        self.store.save(formal)
+        legacy_id = self.store.save(legacy)
+        with self.store.connect(write=True) as conn:
+            conn.execute('ALTER TABLE records DROP COLUMN debug_confirmed')
+        self.store = Store(self.store.home)
+        self.store.save(debug)
+        self.store.save(self.form('10:03:00', '09', outcome='放置失败', record_usage='debug'))
+        self.store.save(self.form('10:04:00', '09', outcome='执行异常', issue='抓取失败'))
+        rows = self.store.rows(DAY)
+        totals = metrics(rows)
+        self.assertEqual([totals[key] for key in ('总记录','纳入统计','调试记录','历史排除','执行异常',
+                                                  '执行异常合计','调试执行异常','历史排除执行异常','放置失败')],
+                         [5, 2, 2, 1, 1, 3, 1, 1, 0])
+        self.assertEqual(totals['到位率'], '1/1 · 100.00%')
+        kept = filtered(rows, {'omit_debug':'1'})
+        self.assertEqual([row['record_usage'] for row in kept], ['formal', 'legacy', 'formal'])
+        self.assertEqual(metrics(kept)['到位率'], totals['到位率'])
+        self.assertEqual(len(filtered(rows, {'record_usage':'debug'})), 2)
+        with zipfile.ZipFile(io.BytesIO(build_export('zip', self.store, DAY, rows, {}))) as bundle:
+            detail = list(csv.DictReader(io.StringIO(bundle.read('测试明细.csv').decode('utf-8-sig'))))
+            self.assertEqual([row['记录用途'] for row in detail], ['正式测试','历史排除，待核实','调试','调试','正式测试'])
+            workbook = load_workbook(io.BytesIO(bundle.read('测试记录.xlsx')))
+            header, summary, *_ = workbook['统计汇总'].values
+            self.assertEqual(dict(zip(header, summary))['执行异常合计'], 3)
+            self.assertEqual(workbook['异常明细'].max_row, 5)
+            self.assertTrue(bundle.read('测试报告.pdf').startswith(b'%PDF-'))
+        self.store.save({**legacy, 'record_usage':'legacy'}, legacy_id)
+        self.assertEqual(metrics(self.store.rows(DAY))['历史排除'], 1)
+        self.store.save({**legacy, 'record_usage':'debug'}, legacy_id)
+        self.assertEqual(metrics(self.store.rows(DAY))['调试执行异常'], 2)
+        self.store.save({**legacy, 'record_usage':'formal'}, legacy_id)
+        self.assertEqual(metrics(self.store.rows(DAY))['执行异常'], 2)
+
     def test_historical_records(self):
         original=Path(__file__).resolve().parents[2]/'data'/'原始数据'
         if not (original/DAY).is_dir():

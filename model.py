@@ -19,7 +19,7 @@ PLACE_METHODS = ('双臂直放', '侧推式放')
 OUTCOMES = ('待确认', '放置成功', '放置失败', '执行异常')
 FAILURE_REASONS = ('放偏', '其他')
 PLACEMENT_QUALITY = {'放置成功': '到位', '放置失败': '未到位', '待确认': '未确认'}
-ISSUES = ('抓取失败', '放置未执行', '放置中断', '目标位置占用', '感知／定位异常', '放置后执行异常', '手动停止', '其他')
+ISSUES = ('抓取失败', '放置未执行', '放置中断', '目标位置占用', '感知／定位异常', '放置后执行异常', '步骤超时', '手动停止', '其他')
 DIRECTIONS = ('前', '后', '左', '右', '多方向', '方向未记录')
 CAPTURE = re.compile(r'(?P<time>\d{2}-\d{2}-\d{2}-\d{6})_(?P<pick>\d+-\d+-\d+)_to_(?P<place>\d+-\d+-\d+)')
 SLOT = re.compile(r'[1-9]\d{0,2}-[1-9]\d{0,2}-[1-9]\d{0,2}')
@@ -118,6 +118,8 @@ CREATE TABLE IF NOT EXISTS records (
  occupancy TEXT NOT NULL DEFAULT '', pick_method TEXT NOT NULL, place_method TEXT NOT NULL,
  color TEXT NOT NULL DEFAULT '未知', lower_color TEXT NOT NULL DEFAULT '',
  outcome TEXT NOT NULL DEFAULT '待确认', quality TEXT NOT NULL DEFAULT '未确认',
+ excluded INTEGER NOT NULL DEFAULT 0 CHECK(excluded IN (0, 1)),
+ debug_confirmed INTEGER NOT NULL DEFAULT 0 CHECK(debug_confirmed IN (0, 1)),
  issue TEXT NOT NULL DEFAULT '', direction TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
  notes TEXT NOT NULL DEFAULT '', incident TEXT NOT NULL DEFAULT '', edited INTEGER NOT NULL DEFAULT 0,
  source TEXT, source_time TEXT NOT NULL DEFAULT '', task_id TEXT NOT NULL DEFAULT '', job_id TEXT NOT NULL DEFAULT '',
@@ -175,6 +177,11 @@ class Store:
         with self.connect() as conn:
             conn.execute('PRAGMA journal_mode=WAL')
             conn.executescript(SCHEMA)
+        with self.connect(write=True) as conn:
+            columns = {column['name'] for column in conn.execute('PRAGMA table_info(records)')}
+            for flag in ('excluded', 'debug_confirmed'):
+                if flag not in columns:
+                    conn.execute(f'ALTER TABLE records ADD COLUMN {flag} INTEGER NOT NULL DEFAULT 0 CHECK({flag} IN (0, 1))')
 
     @contextmanager
     def connect(self, write=False):
@@ -288,6 +295,17 @@ class Store:
             raise ValueError('请填写取箱、放箱位置')
         fields = {k: v[:4000] if k in ('description', 'notes') else v[:100] for k, v in fields.items()}
         fields.update(occurred=occurred, edited=1)
+        if 'record_usage' in payload:
+            usage = payload['record_usage']
+            if not isinstance(usage, str) or usage not in RECORD_USAGES or (usage == 'legacy' and rid is None):
+                raise ValueError('无效的记录用途')
+            fields.update(excluded=int(usage != 'formal'), debug_confirmed=int(usage == 'debug'))
+        elif 'excluded' in payload:
+            if type(payload['excluded']) is not bool:
+                raise ValueError('统计范围必须为勾选或取消勾选')
+            fields['excluded'] = int(payload['excluded'])
+            if not payload['excluded']:
+                fields['debug_confirmed'] = 0
         with self.connect(write=True) as conn:
             self._setup(conn, day)
             if payload.get('phase_id'):
@@ -301,9 +319,11 @@ class Store:
                 # The occurrence time is passed separately so offline records get the correct defaults.
                 fields.pop('occurred')
                 return self._insert(conn, day, occurred, **fields)
-            previous = conn.execute('SELECT outcome, quality, issue FROM records WHERE id=? AND day=?', (rid, day)).fetchone()
+            previous = conn.execute('SELECT outcome, quality, issue, excluded, debug_confirmed FROM records WHERE id=? AND day=?', (rid, day)).fetchone()
             if not previous:
                 raise ValueError('本日期没有这条记录')
+            if payload.get('record_usage') == 'legacy' and record_usage(previous) != 'legacy':
+                raise ValueError('该记录用途已变更，请重新打开编辑窗口')
             if fields['outcome'] == '执行异常' and not unplaced:
                 if previous['outcome'] in ('异常', '执行异常') or legacy_unplaced(previous):
                     fields['quality'] = previous['quality']
@@ -321,6 +341,7 @@ class Store:
                 images[item['record_id']].append(dict(item))
         for row in rows:
             row['evidence'] = images[row['id']]
+            row['record_usage'] = record_usage(row)
             if legacy_unplaced(row):
                 row['outcome'] = '执行异常'
                 row['quality'] = '未放置'
@@ -392,7 +413,17 @@ def candidates(rows, row):
     return sorted(same, key=lambda r: abs((datetime.fromisoformat(r['occurred'])-target).total_seconds()))[:8]
 
 
-FILTERS = ('task_number', 'color', 'phase_id', 'issue', 'pick_method', 'place_method', 'route', 'mode')
+RECORD_USAGES = {'formal': '正式测试', 'debug': '调试', 'legacy': '历史排除，待核实'}
+
+
+def record_usage(row):
+    if not row['excluded']:
+        return 'formal'
+    return 'debug' if row['debug_confirmed'] else 'legacy'
+
+
+FILTERS = ('task_number', 'color', 'phase_id', 'issue', 'pick_method', 'place_method', 'route',
+           'excluded', 'record_usage', 'omit_debug', 'mode')
 MODES = ('放置错误', '放置失败', '待确认', '机器人放置失败', '机器人抓放失败', '执行异常')
 
 
@@ -417,7 +448,11 @@ def route_label(row):
 
 
 def filtered(rows, query):
-    for key in FILTERS[:-1]:
+    if query.get('omit_debug') == '1':
+        rows = [row for row in rows if row['record_usage'] != 'debug']
+    for key in FILTERS:
+        if key in ('mode', 'omit_debug'):
+            continue
         if query.get(key):
             wanted = '' if query[key] == '__empty__' else str(query[key])
             if key == 'route':
@@ -431,16 +466,26 @@ def filtered(rows, query):
 
 
 def metrics(rows):
+    total = len(rows)
+    debug = [row for row in rows if row['record_usage'] == 'debug']
+    legacy = [row for row in rows if row['record_usage'] == 'legacy']
+    rows = [row for row in rows if not row.get('excluded')]
+    formal_anomalies = sum(execution_anomaly(row) for row in rows)
+    debug_anomalies = sum(execution_anomaly(row) for row in debug)
+    legacy_anomalies = sum(execution_anomaly(row) for row in legacy)
     confirmed = [r for r in rows if r['outcome'] != '待确认']
     ok = sum(r['quality'] == '到位' for r in confirmed)
     bad = sum(r['quality'] == '未到位' for r in confirmed)
     success = sum(r['outcome']=='放置成功' for r in rows)
     failed = sum(r['outcome']=='放置失败' for r in rows)
     decided = success + failed
-    return {'放置成功':success, '放置失败':failed, '总记录': len(rows), '待确认': len(rows)-len(confirmed), '抓取成功': sum(r['pick_status']=='成功' for r in rows),
+    return {'放置成功':success, '放置失败':failed, '总记录': total, '纳入统计': len(rows), '不计入统计': total-len(rows), '待确认': len(rows)-len(confirmed), '抓取成功': sum(r['pick_status']=='成功' for r in rows),
             '抓取失败': sum(r['pick_status']=='失败' for r in rows), '已放置': ok+bad,
             '到位': ok, '未到位': bad, '未放置': sum(r['quality']=='未放置' for r in confirmed),
-            '执行异常': sum(execution_anomaly(r) for r in rows), '放置错误': sum(is_error(r) for r in rows),
+            '执行异常': formal_anomalies, '放置错误': sum(is_error(r) for r in rows),
+            '调试记录': len(debug), '历史排除': len(legacy),
+            '执行异常合计': formal_anomalies + debug_anomalies + legacy_anomalies,
+            '调试执行异常': debug_anomalies, '历史排除执行异常': legacy_anomalies,
             '到位率': f'{success}/{decided} · {success/decided:.2%}' if decided else '0/0 · —'}
 
 
@@ -450,6 +495,7 @@ GROUPS = {'取箱 → 放箱': ('route',), '阶段': ('phase',), '拆垛方式':
 
 
 def summaries(rows):
+    rows = [row for row in rows if not row.get('excluded')]
     data = []
     for label, keys in GROUPS.items():
         grouped = defaultdict(list)
