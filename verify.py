@@ -14,7 +14,7 @@ from connections import ConnectionSettings, Endpoint, SUPPORTED_PASSWORD_STORAGE
 from openpyxl import load_workbook
 from PIL import Image
 
-from model import Store, filtered, metrics, templates
+from model import Store, filtered, metrics, summaries
 from reports import build_export
 from robot_data import LocalSource, RecordSync, disk_path, download, photo_color_hint, save_image, scan, zip_download
 
@@ -34,9 +34,9 @@ class Verification(unittest.TestCase):
         self.source = LocalSource(self.source_root)
 
     def form(self, time, task, color='黄色', **updates):
-        template = next(t for t in templates() if t['number'] == task)
-        return {'day':DAY,'occurred':f'{DAY}T{time}','task_number':task,'pick_slot':template['pick'],
-                'place_slot':template['place'],'pallet':'B/B1','pick_method':'双臂直抓','place_method':'侧推式放',
+        pick, place = {'05':('1-2-3','1-1-2'), '09':('1-2-2','1-1-3')}[task]
+        return {'day':DAY,'occurred':f'{DAY}T{time}','task_number':task,'pick_slot':pick,
+                'place_slot':place,'pallet':'B/B1','pick_method':'双臂直抓','place_method':'侧推式放',
                 'color':color,'outcome':'放置成功',**updates}
 
     def fixture(self, dirname, task):
@@ -112,6 +112,7 @@ class Verification(unittest.TestCase):
         self.store.save(self.form('10:00:00','05',outcome='放置失败',quality='未到位',issue='放错格'),rows[0]['id'])
         manual=self.store.save(self.form('10:04:00','09',outcome='放置失败',quality='未到位',issue='放偏'))
         self.save_photo(manual)
+        self.save_photo(rows[0]['id'])
         rows=self.store.rows(DAY)
         target=self.root/'downloads'
         visited=[]
@@ -140,7 +141,15 @@ class Verification(unittest.TestCase):
         manifest = (path/'记录清单.csv').read_text(encoding='utf-8-sig')
         self.assertIn('缺少机器人原始目录', manifest)
         self.assertNotIn('到位判定', manifest.splitlines()[0])
-        self.assertEqual(len(list((path/'现场附件').iterdir())),1)
+        attachments = [row for row in csv.DictReader(io.StringIO(manifest)) if row['现场附件']]
+        self.assertEqual(len(attachments), 2)
+        linked, unlinked = attachments
+        self.assertEqual(linked['机器人原始目录（相对路径）'], f'{DAY}/{TASK5}')
+        self.assertEqual(unlinked['机器人原始目录（相对路径）'], '')
+        for row in attachments:
+            photo = path / row['现场附件']
+            self.assertTrue(photo.is_file())
+            self.assertTrue(photo.name.startswith(f"第{int(row['测试序号']):04}条_{row['时间'][11:19].replace(':', '-')}_照片"))
         self.assertFalse((path/DAY/TASK9).exists())
         self.assertEqual(next((path/'.下载状态').glob('*.part')).stat().st_size,512*1024)
         ready=download(self.source,self.store,DAY,target,selected,rows,opts,lambda **_:None)
@@ -188,8 +197,8 @@ class Verification(unittest.TestCase):
         self.assertEqual(workbook.sheetnames,['测试明细','统计汇总','异常明细'])
         headers,row=list(workbook.active.rows)
         cells={header.value:cell for header,cell in zip(headers,row)}
-        for label, expected in {'备注':'=1+1','取箱格位':'1-2-3','放箱格位':'1-1-2','拆垛方式':'侧拉式抓',
-                                '码垛方式':'双臂直放','下层箱色':'黄色','任务号':'05'}.items():
+        for label, expected in {'备注':'=1+1','取箱格位（行-列-层）':'1-2-3','放箱格位（行-列-层）':'1-1-2','拆垛方式':'侧拉式抓',
+                                '码垛方式':'双臂直放','下层箱色':'黄色','任务序号':'05'}.items():
             self.assertEqual((cells[label].data_type,cells[label].number_format,cells[label].value),('s','@',expected))
         self.assertNotIn('轮次',cells)
         self.assertNotIn('到位判定', cells)
@@ -198,8 +207,8 @@ class Verification(unittest.TestCase):
         values=list(csv.DictReader(io.StringIO(output['csv'].decode('utf-8-sig'))))
         self.assertNotIn('到位判定', values[0])
         self.assertEqual(values[0]['备注'],"'=1+1")
-        self.assertEqual(values[0]['取箱格位'],'1\u20112\u20113')
-        self.assertEqual(values[0]['放箱格位'],'1\u20111\u20112')
+        self.assertEqual(values[0]['取箱格位（行-列-层）'],'1\u20112\u20113')
+        self.assertEqual(values[0]['放箱格位（行-列-层）'],'1\u20111\u20112')
         self.assertEqual(values[0]['码垛方式'],'双臂直放')
         self.assertTrue(output['pdf'].startswith(b'%PDF-'))
         with zipfile.ZipFile(io.BytesIO(output['zip'])) as content:
@@ -285,6 +294,33 @@ class Verification(unittest.TestCase):
         application.post('/api/connection', {**alternate, 'password':''})
         self.assertEqual(application.connection.password, alternate['password'] if SUPPORTED_PASSWORD_STORAGE else '')
 
+    def test_delete_connection_keeps_records_and_does_not_restore_profile(self):
+        application = Application(self.root/'deletion', None)
+        default = Endpoint()
+        default_payload = {'host':default.host,'user':default.user,'root':default.root}
+        alternate = {'host':'192.0.2.2','port':2222,'user':'tester','root':'/var/lib/test data',
+                     'password':'dpapi-verification','remember':SUPPORTED_PASSWORD_STORAGE}
+        key = Endpoint.parse(alternate).key
+        application.post('/api/connection', alternate)
+        alternate_store = application.store
+        rid = alternate_store.save(self.form('10:00:00','05'))
+        application.post('/api/connection', default_payload)
+        sync = application.sync
+        result = application.post('/api/connection', {'delete_profile':key})
+        self.assertFalse(result['disconnected'])
+        self.assertIs(application.sync,sync)
+        self.assertNotIn(key, ConnectionSettings(application.home).saved)
+        self.assertEqual(alternate_store.rows(DAY)[0]['id'],rid)
+        result = application.post('/api/connection', {'delete_profile':default.key})
+        self.assertTrue(result['disconnected'])
+        reloaded = Application(application.home,None)
+        self.assertFalse(reloaded.connection.selected)
+        self.assertIsNone(reloaded.connection.password)
+        self.assertFalse(reloaded.connection.profiles)
+        reloaded.post('/api/connection', alternate)
+        self.assertNotIn(default.key,reloaded.connection.profiles)
+        self.assertEqual(reloaded.store.rows(DAY)[0]['id'],rid)
+
     def test_photo_color_hints_are_conservative(self):
         rid = self.store.save(self.form('10:00:00','05',color='灰色'))
         def attach(kind, color, index):
@@ -329,6 +365,42 @@ class Verification(unittest.TestCase):
         self.store.save({**failure, 'outcome':'执行异常', 'issue':'手动停止'}, rid)
         row = self.store.rows(DAY)[0]
         self.assertEqual((row['outcome'], row['issue'], row['direction']), ('执行异常', '手动停止', ''))
+
+    def test_place_not_executed_is_an_exportable_execution_anomaly(self):
+        issue = '放置未执行'
+        self.store.save(self.form('10:01:00', '09', outcome='执行异常', issue=issue))
+        query = {'mode':'执行异常', 'issue':issue}
+        rows = filtered(self.store.rows(DAY), query)
+        self.assertEqual(len(rows), 1)
+        totals = metrics(rows)
+        self.assertEqual((totals['执行异常'], totals['未放置'], totals['放置失败']), (1, 1, 0))
+        self.assertEqual(totals['到位率'], '0/0 · —')
+        with zipfile.ZipFile(io.BytesIO(build_export('zip', self.store, DAY, rows, query))) as bundle:
+            detail = next(csv.DictReader(io.StringIO(bundle.read('测试明细.csv').decode('utf-8-sig'))))
+            self.assertEqual(detail['失败原因／异常类型'], issue)
+            workbook = load_workbook(io.BytesIO(bundle.read('测试记录.xlsx')))
+            self.assertIn(('问题类别', issue), [row[:2] for row in workbook['统计汇总'].values])
+            self.assertTrue(bundle.read('测试报告.pdf').startswith(b'%PDF-'))
+        result = download(None, self.store, DAY, self.root/'download', rows, rows, query, lambda **_: None)
+        with (Path(result['path'])/'记录清单.csv').open(encoding='utf-8-sig') as manifest:
+            self.assertEqual(next(csv.DictReader(manifest))['失败原因／异常类型'], issue)
+
+    def test_routes_group_by_slots_independently_of_task_number(self):
+        first = self.form('10:00:00','05')
+        second = self.form('10:01:00','05',pick_slot='1-1-3',place_slot='1-2-2',outcome='放置失败')
+        self.store.save(first)
+        rid = self.store.save(second)
+        self.store.save(self.form('10:02:00','05',task_number=''), None)
+        rows = self.store.rows(DAY)
+        groups = [row for row in summaries(rows) if row['dimension'] == '取箱 → 放箱']
+        self.assertEqual({row['group']:row['总记录'] for row in groups}, {'1-2-3 → 1-1-2':2,'1-1-3 → 1-2-2':1})
+        group = next(row for row in groups if row['group'] == '1-1-3 → 1-2-2')
+        self.assertEqual([row['id'] for row in filtered(rows, group['values'])], [rid])
+        self.store.save({**second, 'task_number':'07'}, rid)
+        row = self.store.rows(DAY)[1]
+        self.assertEqual((row['task_number'], row['pick_slot'], row['place_slot']), ('07','1-1-3','1-2-2'))
+        workbook = load_workbook(io.BytesIO(build_export('xlsx', self.store, DAY, rows, {})))
+        self.assertIn(('取箱 → 放箱','1-1-3 → 1-2-2'), [row[:2] for row in workbook['统计汇总'].values])
 
     def test_historical_records(self):
         original=Path(__file__).resolve().parents[2]/'data'/'原始数据'

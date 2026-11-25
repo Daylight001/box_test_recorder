@@ -128,8 +128,21 @@ dialog:has(.compact) { width: min(530px, calc(100% - 28px)); }
   font-size: 13px;
   line-height: 1.5;
 }
+.machine-meta { display: block; white-space: pre-line; overflow-wrap: anywhere; }
+.machine-log { min-width: 0; font-size: 12px; overflow-wrap: anywhere; }
+.machine-log summary { cursor: pointer; }
+.machine-log-expand, .machine-log-collapse { margin-left: 8px; text-decoration: underline; }
+.machine-log:not([open]) .machine-log-collapse,
+.machine-log[open] .machine-log-expand,
+.machine-log[open] #machine-log-preview { display: none; }
+#machine-log-preview { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+#machine-log-full { white-space: pre-wrap; }
+.directory-tip { position: relative; justify-self: start; }
 .outcome-choice:hover .outcome-tip,
-.outcome-choice button:focus-visible + .outcome-tip { display: block; }
+.outcome-choice button:focus-visible + .outcome-tip,
+.directory-tip:hover .outcome-tip,
+.directory-tip:focus-within .outcome-tip { display: block; }
+.directory-tip .outcome-tip { max-width: min(260px, 70vw); }
 #quick-results:has(.outcome-choice:hover) .outcome-choice:not(:hover) .outcome-tip { display: none; }
 @media (max-width: 990px) {
   .frame { width: calc(100% - 30px); }
@@ -158,11 +171,13 @@ dialog:has(.compact) { width: min(530px, calc(100% - 28px)); }
 .priority-label { color: #163f73; font-size: 14px; font-weight: 750; }
 .entry-first button { font-weight: 750; }
 .wide-field { grid-column: 1 / -1; }
+.saved-connections { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
+.saved-connections label { flex: 1 1 160px; min-width: 0; }
+.saved-connections select { width: 100%; min-width: 0; }
 #record-details { padding: 9px 0; border-top: 1px solid var(--line); }
 #record-details summary { cursor: pointer; font-weight: 650; }
 #record-details .edit-grid { margin-top: 10px; }
 #exception-fields { padding: 11px; border: 1px solid #e6cc9a; border-radius: 6px; background: #fffbf3; }
-#exception-fields #lower-review { padding: 0; border: 0; background: transparent; }
 @media (max-width: 650px) { .entry-first { grid-template-columns: minmax(0, 1fr); } }
 
 .method-fields { column-gap: 14px; }

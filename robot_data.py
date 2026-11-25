@@ -24,7 +24,7 @@ from uuid import uuid4
 import paramiko
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from model import CAPTURE, ROBOT_HOST, ROBOT_ROOT, ROBOT_USER, capture_time, csv_data, day_string, now, source_record
+from model import CAPTURE, ROBOT_HOST, ROBOT_ROOT, ROBOT_USER, capture_time, csv_data, day_string, now, outcome_label, source_record
 
 
 @dataclass(frozen=True)
@@ -654,13 +654,15 @@ def transfer(source, parts, entry, target, work, journal):
     return '已下载', '', downloaded
 
 
-def archive_name(day, rows, query, namespace=''):
+def archive_name(day, rows, query, namespace='', *, legacy_label=False):
     day = f'{day}_{namespace[:12]}' if namespace else day
     if rows is None:
         return f'execution_records_{day}_全部'
     identity = json.dumps({'filters': query, 'selection': sorted((r['id'], r['source'] or '') for r in rows)},
                           ensure_ascii=False, sort_keys=True)
     label = {'放置失败':'放置失败','执行异常':'执行异常'}.get(query.get('mode'))
+    if label and not legacy_label:
+        label = outcome_label(label)
     if query.get('range') in ('时段全部','手动勾选'):
         label = query['range']
     suffix = hashlib.sha256(identity.encode()).hexdigest()[:12]
@@ -677,6 +679,10 @@ def download(source, store, day, target_parent, rows, all_rows, query, progress,
         raise ValueError('保存目录不能位于正在回放的日期目录内')
     parent.mkdir(parents=True, exist_ok=True)
     root = inside(parent.resolve(), (archive_name(day, rows, query, namespace),))
+    if query.get('mode') == '放置失败' and not root.exists():
+        legacy = inside(parent.resolve(), (archive_name(day, rows, query, namespace, legacy_label=True),))
+        if (legacy / '.下载状态' / 'transfers.sqlite3').is_file():
+            root = legacy
     root.mkdir(exist_ok=True)
     work = inside(root, ('.下载状态',))
     work.mkdir(exist_ok=True)
@@ -743,24 +749,28 @@ def download(source, store, day, target_parent, rows, all_rows, query, progress,
         status = '缺少机器人原始目录' if not source_name else '未找到原始目录'
         if states is not None:
             status = '有未完成项' if set(states) - {'已下载', '已校验，跳过'} else '已保存'
+        source_path = f'{day}/{source_name}' if source_name else ''
+        record = [row['seq'], row['task_number'], row['occurred'], outcome_label(row['outcome']), row['issue'], source_name or '', source_path]
         if not source_name or rows is not None:
             for evidence in row['evidence']:
                 if evidence['kind'] == '现场':
                     try:
-                        dest = inside(root, ('现场附件', f"{row['seq']:04}-{evidence['file']}"))
+                        time_label = row['occurred'][11:19].replace(':', '-')
+                        suffix = Path(evidence['file']).suffix
+                        name = f"第{row['seq']:04}条_{time_label}_照片{evidence['id']}{suffix}"
+                        dest = inside(root, ('现场附件', name))
                         dest.parent.mkdir(exist_ok=True)
                         shutil.copyfile(store.images / evidence['file'], dest)
-                        manifest.append([row['seq'], row['task_number'], row['occurred'], row['outcome'],
-                                         source_name or '', '附现场照片', f'现场附件/{dest.name}'])
+                        manifest.append([*record, '附现场照片', evidence['label'], f'现场附件/{dest.name}'])
                     except (OSError, ValueError) as error:
                         file_results.append((('现场附件', evidence['file']), 0, '复制失败', str(error)))
                         errors += 1
-        manifest.append([row['seq'], row['task_number'], row['occurred'], row['outcome'], source_name or '', status, ''])
+        manifest.append([*record, status, '', ''])
     if rows is None:
         for unlinked in sorted(set(known) - linked):
             status = '有未完成项' if set(known[unlinked]) - {'已下载', '已校验，跳过'} else '已保存'
-            manifest.append(['', '', '', '未关联现场记录', unlinked, status, ''])
-    atomic_write(root / '记录清单.csv', csv_data(('测试序号', '任务号', '时间', '现场结果', '源目录', '下载状态', '现场附件'), manifest))
+            manifest.append(['', '', '', '未关联现场记录', '', unlinked, f'{day}/{unlinked}', status, '', ''])
+    atomic_write(root / '记录清单.csv', csv_data(('测试序号', '任务序号', '时间', '现场结果', '失败原因／异常类型', '源目录', '机器人原始目录（相对路径）', '下载状态', '照片原名／说明', '现场附件'), manifest))
     atomic_write(root / '文件清单.csv', csv_data(('相对路径', '字节', '状态', '说明'),
                  (('/'.join(parts), size, status, info) for parts, size, status, info in file_results)))
     members = [('/'.join(parts)) for parts, _, status, _ in file_results if status in ('已下载', '已校验，跳过')]

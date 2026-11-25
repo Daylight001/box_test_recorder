@@ -17,15 +17,15 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont, TTFError
 from reportlab.platypus import Image as ReportImage, KeepTogether, LongTable, Paragraph, SimpleDocTemplate, Spacer, TableStyle
 
-from model import csv_data, execution_anomaly, metrics, summaries
+from model import csv_data, execution_anomaly, metrics, outcome_label, summaries
 
-COLUMNS = {'seq':'序号', 'id':'记录 ID', 'occurred':'测试时间', 'task_number':'任务号', 'task_id':'机器人任务 ID',
-           'pick_slot':'取箱格位', 'place_slot':'放箱格位',
+COLUMNS = {'seq':'序号', 'id':'记录 ID', 'occurred':'测试时间', 'task_number':'任务序号', 'task_id':'机器人任务 ID',
+           'pick_slot':'取箱格位（行-列-层）', 'place_slot':'放箱格位（行-列-层）',
            'phase':'阶段', 'conditions':'阶段条件', 'pick_method':'拆垛方式', 'place_method':'码垛方式',
            'color':'当前箱色', 'lower_report':'下层箱色',
            'outcome':'现场结果', 'issue':'失败原因／异常类型', 'direction':'偏移方向',
-           'pick_status':'机器抓取', 'place_status':'机器放置', 'robot_pick_code':'抓取错误码', 'robot_place_code':'放置错误码',
-           'robot_message':'机器说明', 'description':'异常说明', 'notes':'备注', 'source':'机器人执行目录',
+           'pick_status':'机器人日志状态（抓）', 'place_status':'机器人日志状态（放）', 'robot_pick_code':'抓取错误码', 'robot_place_code':'放置错误码',
+           'robot_message':'机器人日志', 'description':'异常说明', 'notes':'备注', 'source':'机器人执行目录',
            'source_time':'JSON 开始时间', 'source_warning':'来源提示', 'job_id':'机器人作业 ID', 'attachment_count':'图片数'}
 BASE_MIME = {'csv':'text/csv; charset=utf-8', 'xlsx':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
              'pdf':'application/pdf','zip':'application/zip'}
@@ -39,6 +39,8 @@ def detail(rows, csv_format=False):
         values = []
         for key in COLUMNS:
             value = len(row['evidence']) if key == 'attachment_count' else row[key]
+            if key == 'outcome':
+                value = outcome_label(value)
             if csv_format and key in COORDINATE_COLUMNS and value:
                 # CSV has no column types. A nonbreaking hyphen prevents Excel date coercion.
                 value = value.replace('-', '\u2011')
@@ -77,9 +79,11 @@ def excel(rows):
     table_sheet(wb.active, list(COLUMNS.values()), detail(rows))
     stats = metrics(rows)
     totals = [{'dimension':'整体','group':'当前范围', **stats}, *summaries(rows)]
-    headers = ['维度', '组别', *stats]
+    # The legacy placement-error count now equals the placement-failure count.
+    stat_keys = [key for key in stats if key != '放置错误']
+    headers = ['维度', '组别（格位按行-列-层）', *(outcome_label(key) for key in stat_keys)]
     table_sheet(wb.create_sheet('统计汇总'), headers,
-                ([x['dimension'],x['group'],*(x[k] for k in stats)] for x in totals))
+                ([x['dimension'],x['group'],*(x[k] for k in stat_keys)] for x in totals))
     table_sheet(wb.create_sheet('异常明细'), list(COLUMNS.values()), detail(anomalies(rows)))
     out = io.BytesIO()
     wb.save(out)
@@ -116,7 +120,7 @@ def pdf_issue_detail(row):
     direction = row['direction']
     if direction in ('前', '后', '左', '右'):
         direction = f'向{direction}'
-    field_result = ' · '.join(filter(None, (row['outcome'], row['issue'], direction)))
+    field_result = ' · '.join(filter(None, (outcome_label(row['outcome']), row['issue'], direction)))
     machine = []
     for label, prefix in (('抓取', 'pick'), ('放置', 'place')):
         status, code = row[f'{prefix}_status'], row[f'robot_{prefix}_code']
@@ -129,7 +133,7 @@ def pdf_issue_detail(row):
     if methods:
         lines.append(f'操作方式：{methods}')
     if machine:
-        lines.append('机器人状态：' + '／'.join(machine))
+        lines.append('机器人日志状态：' + '／'.join(machine))
     if row['robot_message']:
         lines.append(f"机器人日志：{row['robot_message']}")
     return '\n'.join(lines)
@@ -160,31 +164,35 @@ def pdf(store, day, rows, query, evidence):
         return item
 
     stats = metrics(rows)
-    filter_labels = {**COLUMNS, 'phase_id':'阶段 ID', 'mode':'结果筛选'}
-    scope = ' · '.join(f'{filter_labels.get(k,k)} {v}' for k,v in query.items() if v) or '所选日期全部记录'
+    filter_labels = {**COLUMNS, 'phase_id':'阶段 ID', 'route':'取放路线（行-列-层）', 'mode':'结果筛选'}
+    scope = ' · '.join(f'{filter_labels.get(k,k)} {outcome_label(v) if k == 'mode' else v}' for k,v in query.items() if v) or '所选日期全部记录'
     story = [p('搬箱稳定性测试报告','title'), p(f'{day}　｜　{scope}','muted'), Spacer(1,13),
              p(f"放置到位率 {stats['到位率']}。共 {stats['总记录']} 条，待确认 {stats['待确认']} 条，"
-               f"放置错误 {stats['放置错误']} 次，执行异常 {stats['执行异常']} 次。"),
-             p('放置到位率＝放置成功次数÷（放置成功次数＋放置失败次数）。执行异常和待确认不计入分母。','muted'),
-             p('结果汇总','heading'), table(['抓取成功','抓取失败','已放置','放置成功','放置失败','未放置','执行异常'],
+               f"放置未到位 {stats['放置错误']} 次，执行异常 {stats['执行异常']} 次。"),
+             p('放置到位率＝放置到位次数÷（放置到位次数＋放置未到位次数）。执行异常和待确认不计入分母。','muted'),
+             p('结果汇总','heading'), table(['抓取成功','抓取失败','已放置','放置到位','放置未到位','未放置','执行异常'],
                    [[stats[k] for k in ('抓取成功','抓取失败','已放置','放置成功','放置失败','未放置','执行异常')]], [72]*7),
              p('测试阶段与条件','heading')]
     phases = sorted({(r['phase'],r['pick_method'],r['place_method'],r['conditions']) for r in rows})
     story.append(table(['阶段','拆垛方式','码垛方式','条件／版本'], phases, [86,103,103,212]) if phases else p('本范围无记录。'))
-    groups = [g for g in summaries(rows) if g['dimension'] in ('任务','阶段','当前箱色','问题类别')]
+    groups = [g for g in summaries(rows) if g['dimension'] in ('取箱 → 放箱','阶段','当前箱色','问题类别')]
     if groups:
-        story += [p('分组复盘','heading'), table(['维度','组别','样本','抓取成功','已放置','放置错误','到位率'],
+        story += [p('分组复盘','heading'), table(['维度','组别（格位按行-列-层）','样本','抓取成功','已放置','放置未到位','到位率'],
                  ([g[k] for k in ('dimension','group','总记录','抓取成功','已放置','放置错误','到位率')] for g in groups),
                  [102,111,40,57,48,56,90])]
     issues = anomalies(rows)
     if issues:
-        story += [p('异常明细','heading'), table(['序号／任务','时间／格位','箱色／下层','现场结果与机器人信息'],
+        story += [p('异常明细','heading'), table(['序号／任务序号','时间／格位（行-列-层）','箱色／下层','现场结果与机器人信息'],
                   ([f"{r['seq']} / {r['task_number'] or '—'}", f"{r['occurred'][11:19]}\n{r['pick_slot']} → {r['place_slot']}",
                     f"{r['color']} / {r['lower_report']}",
                     pdf_issue_detail(r)] for r in issues),
                   [63,118,78,245])]
     photos = []
     for row, item in evidence:
+        task = f" · 任务 {row['task_number']}" if row['task_number'] else ''
+        caption = p(f"第 {row['seq']} 条{task} · 记录时间 {row['occurred'][:19].replace('T', ' ')}\n"
+                    f"取箱 → 放箱（行-列-层）：{row['pick_slot'] or '未填写'} → {row['place_slot'] or '未填写'}\n"
+                    f"当前箱色／下层箱色：{row['color']}／{row['lower_report']}", 'muted')
         try:
             with Image.open(store.images / item['file']) as source_image:
                 frame = ImageOps.exif_transpose(source_image).convert('RGB')
@@ -194,10 +202,10 @@ def pdf(store, day, rows, query, evidence):
                 compressed.seek(0)
                 max_w, max_h = 338, 199
                 scale = min(max_w/frame.width,max_h/frame.height)
-                photos.append([p(f"第 {row['seq']} 条 · {item['label']}", 'muted'),
+                photos.append([caption, p(item['label'], 'muted'),
                                ReportImage(compressed,width=frame.width*scale,height=frame.height*scale,hAlign='LEFT'),Spacer(1,9)])
         except OSError:
-            photos.append([p(f"第 {row['seq']} 条图片无法读取 · {item['label']}",'muted')])
+            photos.append([caption, p(f"图片无法读取 · {item['label']}", 'muted'), Spacer(1,9)])
     if photos:
         story.append(KeepTogether([p('照片证据','heading'), *photos[0]]))
         story.extend(KeepTogether(block) for block in photos[1:])
@@ -233,7 +241,7 @@ def build_export(format_, store, day, rows, query, image_selection=None):
             path = store.images / item['file']
             if path.is_file():
                 archive.write(path,filename)
-            manifest.append((row['seq'],row['task_number'],row['outcome'],item['label'],row['source'] or '',
+            manifest.append((row['seq'],row['task_number'],outcome_label(row['outcome']),item['label'],row['source'] or '',
                              filename if path.is_file() else '', '已收录' if path.is_file() else '图片不可读'))
-        archive.writestr('图片清单.csv',csv_data(('序号','任务号','现场结果','说明','源目录','包内路径','状态'),manifest))
+        archive.writestr('图片清单.csv',csv_data(('序号','任务序号','现场结果','说明','源目录','包内路径','状态'),manifest))
     return out.getvalue()

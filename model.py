@@ -19,20 +19,10 @@ PLACE_METHODS = ('双臂直放', '侧推式放')
 OUTCOMES = ('待确认', '放置成功', '放置失败', '执行异常')
 FAILURE_REASONS = ('放偏', '其他')
 PLACEMENT_QUALITY = {'放置成功': '到位', '放置失败': '未到位', '待确认': '未确认'}
-ISSUES = ('抓取失败', '放置中断', '目标位置占用', '感知／定位异常', '放置后执行异常', '手动停止', '其他')
+ISSUES = ('抓取失败', '放置未执行', '放置中断', '目标位置占用', '感知／定位异常', '放置后执行异常', '手动停止', '其他')
 DIRECTIONS = ('前', '后', '左', '右', '多方向', '方向未记录')
 CAPTURE = re.compile(r'(?P<time>\d{2}-\d{2}-\d{2}-\d{6})_(?P<pick>\d+-\d+-\d+)_to_(?P<place>\d+-\d+-\d+)')
 SLOT = re.compile(r'[1-9]\d{0,2}-[1-9]\d{0,2}-[1-9]\d{0,2}')
-VERIFIED_TASKS = {'05', '06', '09', '10', '13', '14'}
-
-
-def templates():
-    return [
-        {'number': f'{group * 4 + index:02}', 'pick': f'{row}-{src}-{4-group}',
-         'place': f'{row}-{dst}-{group+1}', 'verified': f'{group * 4 + index:02}' in VERIFIED_TASKS}
-        for group in range(4)
-        for index, (row, src, dst) in enumerate(((1, 2, 1), (2, 2, 1), (1, 1, 2), (2, 1, 2)), 1)
-    ]
 
 
 def now():
@@ -290,8 +280,8 @@ class Store:
             raise ValueError('请选择现场结果')
         if fields['outcome'] != '放置失败':
             fields['direction'] = ''
-        fields['quality'] = PLACEMENT_QUALITY.get(fields['outcome'],
-                                                  '未放置' if fields['issue'] == '抓取失败' else '未确认')
+        unplaced = fields['issue'] in ('抓取失败', '放置未执行')
+        fields['quality'] = PLACEMENT_QUALITY.get(fields['outcome'], '未放置' if unplaced else '未确认')
         fields['color'] = color_name(fields['color']) or '未知'
         fields['lower_color'] = color_name(fields['lower_color'])
         if fields['outcome'] not in ('待确认', '执行异常') and not all(fields[k] for k in ('pick_slot', 'place_slot')):
@@ -314,7 +304,7 @@ class Store:
             previous = conn.execute('SELECT outcome, quality, issue FROM records WHERE id=? AND day=?', (rid, day)).fetchone()
             if not previous:
                 raise ValueError('本日期没有这条记录')
-            if fields['outcome'] == '执行异常' and fields['issue'] != '抓取失败':
+            if fields['outcome'] == '执行异常' and not unplaced:
                 if previous['outcome'] in ('异常', '执行异常') or legacy_unplaced(previous):
                     fields['quality'] = previous['quality']
             self._update(conn, rid, fields)
@@ -402,8 +392,12 @@ def candidates(rows, row):
     return sorted(same, key=lambda r: abs((datetime.fromisoformat(r['occurred'])-target).total_seconds()))[:8]
 
 
-FILTERS = ('task_number', 'color', 'phase_id', 'issue', 'pick_method', 'place_method', 'mode')
+FILTERS = ('task_number', 'color', 'phase_id', 'issue', 'pick_method', 'place_method', 'route', 'mode')
 MODES = ('放置错误', '放置失败', '待确认', '机器人放置失败', '机器人抓放失败', '执行异常')
+
+
+def outcome_label(value):
+    return {'放置成功': '放置到位', '放置失败': '放置未到位', '放置错误': '放置未到位'}.get(value, value)
 
 
 def legacy_unplaced(row):
@@ -418,11 +412,18 @@ def execution_anomaly(row):
     return row['outcome'] in ('执行异常','异常')
 
 
+def route_label(row):
+    return f"{row['pick_slot'] or '未填写'} → {row['place_slot'] or '未填写'}"
+
+
 def filtered(rows, query):
     for key in FILTERS[:-1]:
         if query.get(key):
             wanted = '' if query[key] == '__empty__' else str(query[key])
-            rows = [r for r in rows if str(r[key]) == wanted]
+            if key == 'route':
+                rows = [r for r in rows if route_label(r) == wanted]
+            else:
+                rows = [r for r in rows if str(r[key]) == wanted]
     predicate = {'放置错误': is_error, '放置失败': lambda r: r['outcome'] == '放置失败',
                  '机器人抓放失败': lambda r: '失败' in (r['pick_status'],r['place_status']), '待确认': lambda r: r['outcome'] == '待确认',
                  '机器人放置失败': lambda r: r['place_status'] == '失败', '执行异常': execution_anomaly}.get(query.get('mode'))
@@ -443,7 +444,7 @@ def metrics(rows):
             '到位率': f'{success}/{decided} · {success/decided:.2%}' if decided else '0/0 · —'}
 
 
-GROUPS = {'任务': ('task_number',), '阶段': ('phase',), '拆垛方式': ('pick_method',), '码垛方式': ('place_method',),
+GROUPS = {'取箱 → 放箱': ('route',), '阶段': ('phase',), '拆垛方式': ('pick_method',), '码垛方式': ('place_method',),
           '当前箱色': ('color',),
           '问题类别': ('issue',)}
 
@@ -453,7 +454,7 @@ def summaries(rows):
     for label, keys in GROUPS.items():
         grouped = defaultdict(list)
         for r in rows:
-            group = tuple(str(r[k]) for k in keys)
+            group = tuple(route_label(r) if k == 'route' else str(r[k]) for k in keys)
             grouped[group].append(r)
         for group, subset in sorted(grouped.items()):
             data.append({'dimension': label, 'group': ' / '.join(v or '未填写' for v in group), 'values': {k: v or '__empty__' for k, v in zip(keys, group)}, **metrics(subset)})

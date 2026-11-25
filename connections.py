@@ -83,19 +83,24 @@ class ConnectionSettings:
     def __init__(self, home):
         self.path = home / 'robot_connection.json'
         self.endpoint = Endpoint()
+        self.selected = False
         self.saved = {}
         self.profiles = {}
         self.password = None
         self.warning = ''
         try:
             payload = json.loads(self.path.read_text(encoding='utf-8'))
-            self.endpoint = Endpoint.parse(payload['endpoint'])
+            active = payload['endpoint']
+            if active is not None:
+                self.endpoint = Endpoint.parse(active)
+                self.selected = True
             self.saved = payload.get('passwords', {})
             for item in payload.get('profiles', []):
                 profile = Endpoint.parse(item)
                 self.profiles[profile.key] = profile
-            self.profiles[self.endpoint.key] = self.endpoint
-            self.password = self.remembered(self.endpoint)
+            if self.selected:
+                self.profiles[self.endpoint.key] = self.endpoint
+                self.password = self.remembered(self.endpoint)
         except FileNotFoundError:
             pass
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -120,26 +125,40 @@ class ConnectionSettings:
             saved[endpoint.key] = base64.b64encode(protect(password.encode())).decode()
         else:
             saved.pop(endpoint.key, None)
-        profiles = {**self.profiles, self.endpoint.key:self.endpoint, endpoint.key:endpoint}
+        profiles = {**self.profiles, endpoint.key:endpoint}
         self.write(endpoint, saved, profiles)
         self.profiles = profiles
         self.endpoint, self.saved, self.password = endpoint, saved, password or ''
+        self.selected = True
         self.warning = ''
 
     def write(self, endpoint, saved, profiles=None):
         profiles = self.profiles if profiles is None else profiles
-        atomic_write(self.path, json.dumps({'endpoint': asdict(endpoint), 'passwords': saved,
+        atomic_write(self.path, json.dumps({'endpoint': asdict(endpoint) if endpoint is not None else None, 'passwords': saved,
                                           'profiles':[asdict(profile) for profile in profiles.values()]},
                                          ensure_ascii=False).encode())
 
     def disconnect(self):
         saved = dict(self.saved)
         saved.pop(self.endpoint.key, None)
-        self.write(self.endpoint, saved)
+        self.write(self.endpoint if self.selected else None, saved)
         self.saved, self.password = saved, None
+
+    def remove(self, key):
+        if not isinstance(key, str) or key not in self.profiles:
+            raise ValueError('找不到所选连接，请刷新后重试')
+        profiles = {k: profile for k, profile in self.profiles.items() if k != key}
+        saved = {k: password for k, password in self.saved.items() if k != key}
+        current = self.selected and key == self.endpoint.key
+        self.write(self.endpoint if self.selected and not current else None, saved, profiles)
+        self.profiles, self.saved = profiles, saved
+        if current:
+            self.endpoint, self.password, self.selected = Endpoint(), None, False
+            self.warning = ''
+        return current
 
     def public(self):
         return {**asdict(self.endpoint), 'can_remember': SUPPORTED_PASSWORD_STORAGE,
-                'remembered': self.endpoint.key in self.saved, 'warning': self.warning,
+                'remembered': self.selected and self.endpoint.key in self.saved, 'selected': self.selected, 'warning': self.warning,
                 'profiles':[{**asdict(profile),'key':profile.key,'remembered':profile.key in self.saved}
                             for profile in self.profiles.values()]}

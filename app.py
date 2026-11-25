@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from connections import ConnectionSettings, Endpoint
 from model import (DIRECTIONS, FAILURE_REASONS, FILTERS, ISSUES, MODES, OUTCOMES, PICK_METHODS, PLACE_METHODS,
-                   Store, candidates, capture_time, day_string, filtered, is_error, metrics, now, summaries, templates)
+                   Store, candidates, capture_time, day_string, filtered, is_error, metrics, now, route_label, summaries)
 from reports import BASE_MIME, build_export
 from robot_data import Jobs, LocalSource, RecordSync, download, fetch_photos, robot, robot_snapshot, save_image, photo_color_hint
 
@@ -139,7 +139,9 @@ class Application:
                     'connection':self.connection.public(), 'profile':self.connection.endpoint.key,
                     'directory':str(Path.home() / 'Downloads'), 'options':{
                         'colors':self.store.colors(),'picks':PICK_METHODS,'places':PLACE_METHODS,'outcomes': OUTCOMES,
-                        'issues':ISSUES,'failure_reasons':FAILURE_REASONS,'directions':DIRECTIONS,'modes':MODES,'tasks':templates()}, **periods,
+                        'issues':ISSUES,'failure_reasons':FAILURE_REASONS,'directions':DIRECTIONS,'modes':MODES,
+                        'task_numbers':sorted({r['task_number'] for r in rows if r['task_number']}),
+                        'routes':sorted({route_label(r) for r in rows})}, **periods,
                     'all_totals':metrics(rows),'stats':metrics(selected),'groups':summaries(selected),'rows':selected,
                     'methods':{k:sorted({r[k] for r in rows if r[k]} | {p[k] for p in periods['phases']})
                                for k in ('pick_method','place_method')}}
@@ -195,6 +197,17 @@ class Application:
         if path == '/api/connection':
             if self.replay:
                 raise ValueError('回放模式不使用机器人连接')
+            if 'delete_profile' in payload:
+                key = payload['delete_profile']
+                job = self.jobs.latest()
+                if (self.connection.selected and key == self.connection.endpoint.key and
+                        job and job['state'] in ('queued', 'running')):
+                    raise ValueError('请等下载或读图结束后再删除当前连接')
+                disconnected = self.connection.remove(key)
+                if disconnected:
+                    self.sync.reset()
+                    self.activate()
+                return {'disconnected': disconnected, 'connection': self.connection.public()}
             if payload.get('disconnect'):
                 self.connection.disconnect()
             else:
