@@ -86,6 +86,11 @@ td.note { color: var(--muted); }
 .tag.pass { background: #d9f0e7; color: #145944; }
 .tag.fail { background: #fae3dd; color: #822c23; }
 .tag.warn { background: #ffedcc; color: #6b4712; }
+#jobbar { max-height: min(34vh, 320px); overflow: auto; margin-bottom: 10px; }
+#jobbar .job > div:first-child { min-width: 0; flex: 1 1 280px; }
+#jobbar .actions { justify-content: flex-end; }
+#jobbar .job:last-child { margin-bottom: 0; }
+#jobbar progress { width: min(100%, 360px); }
 .job, .notice { background: #f0f7fe; border: 1px solid #bcd3ea; border-radius: 6px; padding: 8px 12px; margin: 0 0 10px; }
 .notice.error, .job.failed { background: #fff0e7; color: #793c26; border-color: #e7bdad; }
 .path { overflow-wrap: anywhere; font-size: 12px; padding-top: 3px; }

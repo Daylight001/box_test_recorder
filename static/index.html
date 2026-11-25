@@ -25,10 +25,7 @@
     <div class="day-info"><strong id="day-info">正在打开记录</strong><small id="robot-info"></small></div>
     <div class="actions"><button id="phase-help" type="button">阶段说明</button><button id="new-phase" title="测试参数、版本或拆码方式变化时，用阶段区分前后记录">新建阶段</button></div>
   </section>
-  <aside id="jobbar" class="job" hidden aria-live="polite">
-    <div><strong id="job-name"></strong><div id="job-detail" class="muted"></div><div id="job-path" class="path"></div><progress id="job-progress" aria-label="任务进度" hidden></progress></div>
-    <div class="actions"><button id="retry" hidden>重试补传</button><button id="open-download-folder" hidden>打开下载目录</button><button id="dismiss-job" hidden aria-label="关闭下载或任务状态">关闭</button></div>
-  </aside>
+  <aside id="jobbar" aria-label="下载与读图任务" hidden></aside>
   <div id="notice" class="notice" aria-live="polite" hidden></div>
   <section class="kpis" aria-label="当天测试概况" id="kpis"></section>
   <section id="main-filters" class="filterbar" aria-label="记录筛选">

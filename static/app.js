@@ -9,7 +9,10 @@ let lowerHint = {}, lowerRequest = 0;
 let nextPastedPhoto = 1;
 let savingRecord = false;
 const dimensions = ['取箱 → 放箱','当前箱色','问题类别','阶段','拆垛方式','码垛方式'];
-let state, current, currentJob, pollId, lastScanOk = false;
+let state, current, pollId, lastScanOk = false;
+let jobs = [], jobPollVersion = 0, queueAvailable = true;
+const handledPhotos = new Set();
+const dismissedJobs = new Set(JSON.parse(sessionStorage.getItem('box-dismissed-jobs') || '[]'));
 let jobRequestPending = false;
 let syncRequest, syncDay, lastSync, syncRevision;
 const selectedPhotos = new Set();
@@ -26,14 +29,17 @@ const filters = () => Object.fromEntries([...document.querySelectorAll('.filter'
 const day = () => $('day').value;
 const params = extra => new URLSearchParams({day:day(), ...extra});
 const localTimestamp = () => { const date = new Date(); return new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,19); };
-const isActive = () => ['queued','running'].includes(currentJob?.state);
+const jobActive = job => ['queued','running','pausing','cancelling'].includes(job.state);
+const isActive = () => jobs.some(jobActive);
 
 async function request(path, payload, upload=false) {
   const spec = payload === undefined ? {} : {method:'POST', headers:{'X-Recorder-Token':token}, body:upload ? payload : JSON.stringify(payload)};
   const response = await fetch(path,spec);
   if (!response.ok) {
     const problem = await response.json();
-    throw new Error(problem.error || `HTTP ${response.status}`);
+    const error = new Error(problem.error || `HTTP ${response.status}`);
+    error.status = response.status;
+    throw error;
   }
   return response;
 }
@@ -293,85 +299,83 @@ function updatePhotoCount() { $('selection-count').textContent = `已在当前�
 function bytes(count) { return count>=1048576 ? `${(count/1048576).toFixed(1)} MB` : `${(count/1024).toFixed(1)} KB`; }
 
 function renderJob() {
-  const job = currentJob;
-  $('jobbar').hidden = !job;
-  $('photos').disabled = isActive() || jobRequestPending;
+  $('photos').disabled = jobRequestPending || (!queueAvailable && isActive()) || jobs.some(job=>job.name==='读取机器人照片' && jobActive(job));
   updateDownloadButton();
-  if (!job) return;
-  $('jobbar').classList.toggle('failed',['failed','partial'].includes(job.state));
-  const progress = $('job-progress');
-  progress.hidden = !isActive();
-  if (job.total > 0) { progress.max=job.total; progress.value=job.done || 0; }
-  else progress.removeAttribute('value');
-  const {day, scope, filters, record, destination} = job.params;
-  const range = {all:'全天全部', selected:'手动勾选', timed:'时段全部', filtered:filters?.mode || '筛选记录'}[scope];
-  $('job-name').textContent = [job.name, day, outcomeLabel(range), record && `记录 ID ${record}`].filter(Boolean).join(' · ');
-  const status = {queued:'排队中', running:'运行中', done:'已完成', partial:'部分完成', failed:'失败'}[job.state];
-  $('job-detail').textContent = [status, job.stage, job.total>0 ? `${job.done}/${job.total} 项` : '', job.bytes?`原始文件 ${bytes(job.bytes)}`:'',
-    job.downloaded?`本次传输 ${bytes(job.downloaded)}`:'',job.error_count?`${job.error_count} 项待处理`:'',job.message].filter(Boolean).join(' · ');
-  $('job-path').textContent = job.path || destination || '';
-  $('job-path').title = $('job-path').textContent;
-  if (job.path && job.name==='下载原始数据') $('job-path').textContent += '  （详见记录清单.csv和文件清单.csv）';
-  $('open-download-folder').hidden = job.name !== '下载原始数据' || !job.path || !['done','partial'].includes(job.state);
-  $('retry').disabled = jobRequestPending;
-  $('retry').hidden = job.name !== '下载原始数据' || !['partial','failed'].includes(job.state);
-  $('dismiss-job').hidden = isActive();
-}
-
-function showJob(job) {
-  currentJob = job;
-  clearTimeout(pollId);
-  renderJob();
-  if (isActive()) pollId = setTimeout(guard(poll),300);
+  const visible = jobs.filter(job=>jobActive(job) || !dismissedJobs.has(job.id));
+  const bar = $('jobbar');
+  bar.hidden = !visible.length;
+  const focused = bar.contains(document.activeElement) ? document.activeElement.dataset : null;
+  bar.innerHTML = visible.map(job=>{
+    const {day, scope, filters, record, destination, start, end, selected_count} = job.params;
+    const state = job.state;
+    const download = job.name === '下载原始数据';
+    const range = {all:'全天全部', selected:'手动勾选', timed:'时段全部', filtered:filters?.mode || '筛选记录'}[scope];
+    const timeRange = start || end ? `${start || '00:00'}–${end || '23:59'}` : '';
+    const title = [job.name, day, outcomeLabel(range), timeRange, selected_count != null && `${selected_count} 条记录`, record && `记录 ID ${record}`].filter(Boolean).join(' · ');
+    const status = {queued:'排队中', running:'运行中', pausing:'正在暂停', paused:'已暂停', cancelling:'正在取消', cancelled:'已取消', done:'已完成', partial:'部分完成', failed:'失败'}[state];
+    const progress = job.total ? `${job.done}/${job.total} 项` : job.stage==='计算文件数和大小' ? `已发现 ${job.found || 0} 个文件` : '';
+    const detail = [status, job.stage, progress, job.downloaded && `本次传输 ${bytes(job.downloaded)}`, job.error_count && `${job.error_count} 项待处理`, job.message].filter(Boolean).join(' · ');
+    const button = (action,label)=>`<button type="button" data-job="${html(job.id)}" data-action="${action}" ${jobRequestPending?'disabled':''}>${label}</button>`;
+    const actions = [];
+    if (queueAvailable && download && ['queued','running'].includes(state)) actions.push(button('pause','暂停'));
+    if (download && ['paused','partial','failed'].includes(state)) actions.push(button('resume',state==='paused'?'继续':'重试补传'));
+    if (queueAvailable && download && ['queued','running','pausing','paused','partial','failed'].includes(state)) actions.push(button('cancel','取消下载'));
+    if (download && job.path && !jobActive(job)) actions.push(button('open','打开下载目录'));
+    if (!jobActive(job) && state!=='paused') actions.push(button('dismiss','关闭'));
+    return `<div class="job ${['failed','partial'].includes(state)?'failed':''}">
+      <div><strong>${html(title)}</strong><div class="muted">${html(detail)}</div><div class="path">${html(job.path || destination)}</div>
+      ${jobActive(job) && state!=='queued' ? `<progress aria-label="${html(title)}进度" ${job.total ? `max="${job.total}" value="${job.done}"` : ''}></progress>` : ''}</div>
+      <div class="actions">${actions.join('')}</div></div>`;
+  }).join('');
+  if (focused) [...bar.querySelectorAll('button')].find(b=>b.dataset.job===focused.job && b.dataset.action===focused.action)?.focus();
 }
 
 async function restoreJob() {
-  const {job} = await api('/api/jobs/latest');
-  if (job && (['queued','running'].includes(job.state) || job.id !== sessionStorage.getItem('box-dismissed-job'))) {
-    showJob(job);
+  const version = ++jobPollVersion;
+  clearTimeout(pollId);
+  try {
+    let result;
+    let available = true;
+    try {
+      result = await api('/api/jobs');
+    } catch (error) {
+      if (error.status !== 404) throw error;
+      // The running service may still be finishing a download on the previous version.
+      available = false;
+      const {job} = await api('/api/jobs/latest');
+      result = {jobs:job ? [job] : []};
+    }
+    if (version !== jobPollVersion) return;
+    queueAvailable = available;
+    jobs = result.jobs;
+    renderJob();
+    for (const job of jobs) {
+      if (job.name !== '读取机器人照片' || jobActive(job) || handledPhotos.has(job.id)) continue;
+      handledPhotos.add(job.id);
+      if (!$('edit-dialog').open || current !== job.params.record || state?.profile !== job.params.profile || day() !== job.params.day) continue;
+      if (job.state === 'done') {
+        const payload = await api(`/api/record/${current}?${params({})}`);
+        if (!$('edit-dialog').open || current !== job.params.record || state?.profile !== job.params.profile || day() !== job.params.day) continue;
+        renderPhotos(payload);
+      }
+      notice(job.message,job.state!=='done','editor-notice');
+    }
+  } finally {
+    if (version === jobPollVersion) pollId = setTimeout(guard(restoreJob),isActive()?700:2500);
   }
 }
 
 async function startJob(path, data) {
-  if (jobRequestPending || isActive()) throw new Error('已有任务正在运行');
+  if (jobRequestPending) return;
   notice();
   jobRequestPending = true;
   renderJob();
   try {
-    const job = await api(path,data);
-    showJob(job);
-    if (!isActive() && job.name === '读取机器人照片') await poll();
-  } catch (error) {
-    if (error.message.startsWith('已有任务运行')) await restoreJob();
-    throw error;
+    await api(path,data);
+    await restoreJob();
   } finally {
     jobRequestPending = false;
     renderJob();
-  }
-}
-
-async function poll() {
-  if (!currentJob) return;
-  const id = currentJob.id;
-  try {
-    const job = await api(`/api/job/${id}`);
-    if (currentJob?.id !== id) return;
-    currentJob = job;
-  }
-  catch (error) {
-    if (currentJob?.id === id && isActive()) pollId = setTimeout(guard(poll),1500);
-    throw error;
-  }
-  renderJob();
-  if (isActive()) { pollId = setTimeout(guard(poll),600); return; }
-  if (currentJob.name==='读取机器人照片') {
-    if (currentJob.state==='failed') {
-      if ($('edit-dialog').open) notice(currentJob.message,true,'editor-notice');
-    } else if ($('edit-dialog').open && current===currentJob.params.record) {
-      const payload = await api(`/api/record/${current}?${params({})}`);
-      renderPhotos(payload);
-      notice(currentJob.message,false,'editor-notice');
-    }
   }
 }
 
@@ -484,9 +488,9 @@ function updateDownloadButton() {
   const unlinked = unlinkedDownloadCount();
   const selected = rows.filter(row=>chosenSources.has(row.source));
   const allowed = scope==='selected' ? selected.length : wholeDay || rows.length || unlinked;
-  $('start-download').disabled = Boolean(isActive() || jobRequestPending || !catalog || !allowed);
+  $('start-download').disabled = Boolean(jobRequestPending || (!queueAvailable && isActive()) || !catalog || !allowed);
   const count = scope==='selected' ? selected.length : rows.length;
-  $('start-download').textContent = wholeDay ? '下载全天原始数据' : downloadOutcomes[scope] ? `下载${outcomeLabel(downloadOutcomes[scope])}` : count ? `下载 ${count} 条` : '开始下载';
+  $('start-download').textContent = queueAvailable && isActive() ? '加入下载队列' : wholeDay ? '下载全天原始数据' : downloadOutcomes[scope] ? `下载${outcomeLabel(downloadOutcomes[scope])}` : count ? `下载 ${count} 条` : '开始下载';
 }
 
 function unlinkedDownloadCount() {
@@ -635,7 +639,7 @@ $('connection').onclick = ()=>{
   renderConnectionHistory(state.connection.selected ? state.profile : '');
   if (!state.connection.selected && !state.connection.profiles.length) fillConnection(state.connection);
   $('remember-label').hidden = !state.connection.can_remember;
-  if (currentJob && isActive()) notice('下载或读图完成后即可切换机器人',false,'connection-notice');
+  if (isActive()) notice('下载或读图完成后即可切换机器人',false,'connection-notice');
   else notice(state.connection.warning,false,'connection-notice');
   $('config-dialog').showModal();
 };
@@ -708,20 +712,21 @@ $('phase-help').onclick = ()=>{
   $('phase-help-list').innerHTML = state.phases.map(phase=>`<div><time>${html(phase.started.slice(11,19))}</time><div><strong>${html(phase.name)}</strong><small>${html(phase.pick_method)} / ${html(phase.place_method)}</small>${phase.conditions?`<small>${html(phase.conditions)}</small>`:''}</div></div>`).join('');
   $('phase-help-dialog').showModal();
 };
-$('retry').onclick = guard(()=>startJob('/api/retry-download',{job:currentJob.id}));
-$('open-download-folder').onclick = guard(async event=>{
-  const button = event.currentTarget;
-  button.disabled = true;
-  try {
-    await api('/api/open-download-folder',{job:currentJob.id});
-  } finally {
-    button.disabled = false;
+$('jobbar').onclick = guard(async event=>{
+  const button = event.target.closest('button[data-job]');
+  if (!button || jobRequestPending) return;
+  const {job, action} = button.dataset;
+  if (action === 'dismiss') {
+    dismissedJobs.add(job);
+    sessionStorage.setItem('box-dismissed-jobs',JSON.stringify([...dismissedJobs].slice(-50)));
+    renderJob();
+  } else if (action === 'open') {
+    await api('/api/open-download-folder',{job});
+  } else if (action !== 'cancel' || window.confirm('取消此下载任务？已下载的文件会保留。')) {
+    const legacyRetry = !queueAvailable && action === 'resume';
+    await startJob(legacyRetry ? '/api/retry-download' : '/api/download-control',{job,action});
   }
 });
-$('dismiss-job').onclick = ()=>{
-  sessionStorage.setItem('box-dismissed-job',currentJob.id);
-  showJob(null);
-};
 $('config-form').onsubmit = guard(async event=>{
   event.preventDefault();
   if (isActive()) throw new Error('请等下载或读图结束后再切换机器人');
@@ -736,7 +741,7 @@ $('config-form').onsubmit = guard(async event=>{
     const entries=Object.fromEntries(new FormData(form));
     await api('/api/connection',{...entries,remember:form.elements.remember.checked});
     form.reset(); $('config-dialog').close();
-    lastSync=null; syncRevision=null; lastScanOk=false; currentJob=null; selectedPhotos.clear(); renderJob();
+    lastSync=null; syncRevision=null; lastScanOk=false; selectedPhotos.clear(); renderJob();
     document.querySelectorAll('.filter').forEach(el=>el.value='');
     auto.checked = sessionStorage.getItem('box-auto-sync')!=='off';
     await load(); await scanDay(true);
@@ -828,7 +833,8 @@ $('link-record').onclick = guard(async()=>{
   await openRecord(current); await load(); notice('已关联机器人记录',false,'editor-notice');
 },'editor-notice');
 $('photos').onclick = guard(async()=>{
-  await startJob('/api/photos',{day:day(),profile:state.profile,id:current}); notice('正在读取头摄照片',false,'editor-notice');
+  notice('已加入读图队列',false,'editor-notice');
+  await startJob('/api/photos',{day:day(),profile:state.profile,id:current});
 },'editor-notice');
 function photoFeedback(message='', error=false) {
   const feedback = $('photo-feedback');

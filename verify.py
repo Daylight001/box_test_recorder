@@ -5,9 +5,12 @@ import io
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 from pathlib import Path
 from contextlib import nullcontext
+from threading import Event
+from time import monotonic, sleep
 
 from app import Application
 from connections import ConnectionSettings, Endpoint, SUPPORTED_PASSWORD_STORAGE
@@ -185,6 +188,101 @@ class Verification(unittest.TestCase):
         zipped = zip_download(result['path'],lambda **_:None)
         with zipfile.ZipFile(zipped['path']) as contents:
             self.assertEqual(contents.read(f'{DAY}/{TASK5}/raw/{folder}/image.jpg'),leaf.read_bytes())
+
+    def test_download_queue_pauses_mid_file_and_resumes_after_next_task(self):
+        sample = self.fixture(TASK5, '05') / 'raw' / 'sample.bin'
+        started, release = Event(), Event()
+        offsets = []
+        source = self.source
+
+        class SlowSource(LocalSource):
+            def open(self, parts):
+                handle = source.open(parts)
+                if parts[-1] != 'sample.bin':
+                    return handle
+
+                class WatchRead:
+                    def __enter__(self): return self
+                    def __exit__(self, *_): handle.close()
+                    def seek(self, offset):
+                        offsets.append(offset)
+                        handle.seek(offset)
+                    def read(self, count):
+                        chunk = handle.read(count)
+                        if len(offsets) == 1:
+                            started.set()
+                            if not release.wait(4):
+                                raise TimeoutError('test read was not released')
+                        return chunk
+
+                return WatchRead()
+
+        application = Application(self.root/'queue', self.source_root)
+        application.replay = SlowSource(self.source_root)
+        payload = {'day': DAY, 'destination':str(self.root/'first'), 'scope':'all'}
+
+        def wait_for(job, state):
+            deadline = monotonic() + 5
+            while monotonic() < deadline:
+                current = application.get(f'/api/job/{job}', {})
+                if current['state'] == state:
+                    return current
+                sleep(.01)
+            self.fail(f'Expected {state}: {current}')
+
+        def control(job, action):
+            return application.post('/api/download-control', {'job':job, 'action':action})
+
+        try:
+            first = application.post('/api/download', payload)['id']
+            self.assertTrue(started.wait(4))
+            queued = application.post('/api/download', {**payload, 'destination':str(self.root/'second'), 'scope':'selected', 'sources':[TASK5]})
+            self.assertEqual(queued['state'], 'queued')
+            cancelled = application.post('/api/download', {**payload, 'destination':str(self.root/'third')})
+            self.assertEqual(control(cancelled['id'], 'cancel')['state'], 'cancelled')
+            self.assertEqual(control(first, 'pause')['state'], 'pausing')
+            release.set()
+            paused = wait_for(first, 'paused')
+            wait_for(queued['id'], 'done')
+            root = Path(paused['path'])
+            self.assertEqual(next((root/'.下载状态').glob('*.part')).stat().st_size, 512*1024)
+            self.assertEqual([job['state'] for job in application.get('/api/jobs', {})['jobs']], ['paused','done','cancelled'])
+            control(first, 'resume')
+            wait_for(first, 'done')
+            self.assertEqual(offsets, [0, 0, 512*1024])
+            self.assertEqual((root/DAY/TASK5/'raw'/'sample.bin').read_bytes(), sample.read_bytes())
+            self.assertFalse((self.root/'third').exists())
+        finally:
+            release.set()
+            application.jobs.shutdown()
+
+    def test_download_saves_new_manifest_when_old_one_is_locked(self):
+        from robot_data import atomic_write
+
+        self.fixture(TASK5, '05')
+        self.store.ingest(DAY, scan(self.source, DAY))
+        rows = self.store.rows(DAY)
+        target = self.root/'downloads'
+        first = download(self.source, self.store, DAY, target, None, rows, {}, lambda **_: None)
+        path = Path(first['path'])
+        previous = (path/'记录清单.csv').read_bytes()
+
+        def blocked_write(destination, data):
+            if destination.name == '记录清单.csv':
+                raise PermissionError('file is open')
+            return atomic_write(destination, data)
+
+        with patch('robot_data.atomic_write', side_effect=blocked_write):
+            second = download(self.source, self.store, DAY, target, None, rows, {}, lambda **_: None)
+        self.assertEqual(second['error_count'], 0)
+        self.assertEqual(second['reused'], first['done'])
+        alternate, = path.glob('记录清单_新版_*.csv')
+        self.assertIn(alternate.name, second['message'])
+        self.assertEqual((path/'记录清单.csv').read_bytes(), previous)
+        self.assertIn(TASK5, alternate.read_text(encoding='utf-8-sig'))
+        archive = zip_download(path, lambda **_: None)
+        with zipfile.ZipFile(archive['path']) as bundle:
+            self.assertIn(alternate.name, bundle.namelist())
 
     def test_export_format_and_missing_attachment(self):
         rid=self.store.save(self.form('10:00:00','05',outcome='放置失败',quality='未到位',issue='放偏',notes='=1+1'))

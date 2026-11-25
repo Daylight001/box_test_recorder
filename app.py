@@ -145,6 +145,8 @@ class Application:
                     'all_totals':metrics(rows),'stats':metrics(selected),'groups':summaries(selected),'rows':selected,
                     'methods':{k:sorted({r[k] for r in rows if r[k]} | {p[k] for p in periods['phases']})
                                for k in ('pick_method','place_method')}}
+        if path == '/api/jobs':
+            return {'jobs': self.jobs.list()}
         if path == '/api/jobs/latest':
             return {'job': self.jobs.latest()}
         if path.startswith('/api/job/'):
@@ -199,15 +201,15 @@ class Application:
                 raise ValueError('回放模式不使用机器人连接')
             if 'delete_profile' in payload:
                 key = payload['delete_profile']
-                job = self.jobs.latest()
-                if (self.connection.selected and key == self.connection.endpoint.key and
-                        job and job['state'] in ('queued', 'running')):
+                if self.connection.selected and key == self.connection.endpoint.key and self.jobs.busy():
                     raise ValueError('请等下载或读图结束后再删除当前连接')
                 disconnected = self.connection.remove(key)
                 if disconnected:
                     self.sync.reset()
                     self.activate()
                 return {'disconnected': disconnected, 'connection': self.connection.public()}
+            if self.jobs.busy():
+                raise ValueError('请等下载或读图结束后再切换连接')
             if payload.get('disconnect'):
                 self.connection.disconnect()
             else:
@@ -215,11 +217,16 @@ class Application:
             self.sync.reset()
             self.activate()
             return {'connected':self.connection.password is not None}
-        if path == '/api/retry-download':
-            return self.jobs.retry_download(payload.get('job',''))
+        if path in ('/api/download-control', '/api/retry-download'):
+            action = 'resume' if path == '/api/retry-download' else payload.get('action')
+            if action == 'resume' and not self.replay and self.connection.password is None:
+                job = self.jobs.get(payload.get('job',''))
+                if job and job['params'].get('needs_source'):
+                    raise ValueError('请先连接此下载任务的机器人，再继续下载')
+            return self.jobs.control_download(payload.get('job',''), action, self.connection.endpoint.key)
         if path == '/api/open-download-folder':
             job = self.jobs.get(payload.get('job', ''))
-            if not job or job['name'] != '下载原始数据' or job['state'] not in ('done', 'partial') or not job.get('path'):
+            if not job or job['name'] != '下载原始数据' or job['state'] not in ('done', 'partial', 'paused', 'cancelled', 'failed') or not job.get('path'):
                 raise ValueError('请先完成原始数据下载')
             folder = Path(job['path'])
             if not folder.is_absolute() or not folder.is_dir():
@@ -269,7 +276,7 @@ class Application:
                     raise ValueError('请选择有效的机器人执行目录')
                 indexed = {row['source']:row for row in rows if row['source']}
                 selected = [indexed.get(name) or {'id':0,'source':name,'occurred':capture_time(day,name),
-                            'seq':'','task_number':'','outcome':'未同步','evidence':[]} for name in sorted(set(names))]
+                            'seq':'','task_number':'','issue':'','outcome':'未同步','evidence':[]} for name in sorted(set(names))]
             if scope == 'filtered':
                 start, end = str(payload.get('start','')), str(payload.get('end',''))
                 if any(value and not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d',value) for value in (start,end)) or (start and end and start>end):
@@ -277,11 +284,17 @@ class Application:
                 selected = [row for row in selected if within_time(row,start,end)]
                 if not selected:
                     raise ValueError('这个范围内没有可下载的记录')
-            params = {'day':day,'destination':destination,'scope':scope,'filters':query}
-            store, endpoint, password = self.store, self.connection.endpoint, self.connection.password
-            if not self.replay and password is None and (selected is None or any(r['source'] for r in selected)):
+            params = {'day':day,'destination':destination,'scope':scope,'filters':query,'profile':self.connection.endpoint.key,
+                      'start':payload.get('start',''),'end':payload.get('end',''),
+                      'selected_count':None if selected is None else len(selected)}
+            needs_source = selected is None or any(r['source'] for r in selected)
+            params['needs_source'] = needs_source
+            store, endpoint = self.store, self.connection.endpoint
+            if not self.replay and self.connection.password is None and needs_source:
                 raise ValueError('请先在右上角设置机器人连接')
-            return self.jobs.submit('下载原始数据',lambda p:self.fetch_raw(store,endpoint,password,day,destination,selected,rows,query,p),params)
+            return self.jobs.submit('下载原始数据',
+                                    lambda p:self.fetch_raw(store,endpoint,self.connection.password,day,destination,selected,rows,query,p),
+                                    params)
         raise FileNotFoundError
 
     def fetch(self, store, endpoint, password, row, progress):
@@ -291,6 +304,7 @@ class Application:
         return {'stage':'照片读取完成','message':f'找到 {count} 张可读照片' if count else '此记录没有可读的头摄照片'}
 
     def fetch_raw(self, store, endpoint, password, day, destination, selected, rows, query, progress):
+        progress(stage='连接数据源')
         if selected is not None and not any(r['source'] for r in selected):
             return download(None,store,day,destination,selected,rows,query,progress,
                             namespace=endpoint.key if endpoint.key != Endpoint().key else '')
@@ -409,7 +423,7 @@ def main():
             pass
         finally:
             server.app.sync.reset()
-            server.app.jobs.executor.shutdown(wait=True,cancel_futures=True)
+            server.app.jobs.shutdown()
 
 
 if __name__=='__main__':

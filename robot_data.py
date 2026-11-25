@@ -389,48 +389,102 @@ class RecordSync:
         return self.status(names,result,bool(updates))
 
 
+class DownloadInterrupted(Exception):
+    pass
+
+
 class Jobs:
+    ACTIVE = ('queued', 'running', 'pausing', 'cancelling')
+
     def __init__(self):
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='robot')
         self.lock = Lock()
         self.states = {}
         self.operations = {}
+        self.worker_queued = False
 
     def submit(self, name, operation, params=None):
         with self.lock:
-            if any(s['state'] in ('queued', 'running') for s in self.states.values()):
-                raise ValueError('已有任务运行，请等待完成后再开始')
             if len(self.states) >= 25:
-                oldest = next(iter(self.states))
+                oldest = next((jid for jid, state in self.states.items()
+                               if state['state'] not in (*self.ACTIVE, 'paused')), None)
+                if oldest is None:
+                    raise ValueError('任务队列已满，请取消不再需要的任务')
                 del self.states[oldest]
-                del self.operations[oldest]
+                self.operations.pop(oldest, None)
             jid = uuid4().hex
             self.operations[jid] = operation
             self.states[jid] = {'id': jid, 'name': name, 'state': 'queued', 'stage': '', 'total': 0, 'done': 0,
                                 'bytes': 0, 'error_count': 0, 'params': params or {}}
+            self._schedule()
+            return dict(self.states[jid])
 
-        def progress(**values):
+    def _schedule(self):
+        if not self.worker_queued:
+            self.worker_queued = True
+            self.executor.submit(self._drain)
+
+    def _drain(self):
+        while True:
             with self.lock:
-                self.states[jid].update(values)
+                job = next((state for state in self.states.values() if state['state'] == 'queued'), None)
+                if job is None:
+                    self.worker_queued = False
+                    return
+                job.update(state='running', stage='', found=0, done=0, total=0, bytes=0,
+                           downloaded=0, error_count=0, message='')
+                operation = self.operations[job['id']]
 
-        def run():
-            progress(state='running')
+            def progress(**values):
+                with self.lock:
+                    job.update(values)
+                    if job['state'] in ('pausing', 'cancelling'):
+                        raise DownloadInterrupted
+
             try:
                 payload = operation(progress) or {}
-                progress(state='partial' if payload.get('error_count') else 'done', **payload)
+                outcome = 'partial' if payload.get('error_count') else 'done'
+            except DownloadInterrupted:
+                payload, outcome = {}, 'failed'
             except Exception as error:
-                progress(state='failed', message=f'{type(error).__name__} · {error}')
+                payload, outcome = {'message': f'{type(error).__name__} · {error}'}, 'failed'
+            with self.lock:
+                if job['state'] in ('pausing', 'cancelling') and outcome not in ('done', 'partial'):
+                    job['state'] = 'paused' if job['state'] == 'pausing' else 'cancelled'
+                else:
+                    job.update(state=outcome, **payload)
+                if job['state'] in ('done', 'cancelled'):
+                    self.operations.pop(job['id'], None)
 
-        self.executor.submit(run)
-        return self.get(jid)
-
-    def retry_download(self, jid):
+    def control_download(self, jid, action, profile):
         with self.lock:
-            prior = self.states.get(jid)
-            if not prior or prior['name'] != '下载原始数据' or prior['state'] not in ('failed', 'partial'):
-                raise ValueError('没有可重试的下载任务')
-            operation = self.operations[jid]
-        return self.submit(prior['name'], operation, prior['params'])
+            job = self.states.get(jid)
+            if not job or job['name'] != '下载原始数据':
+                raise ValueError('找不到下载任务')
+            state = job['state']
+            if action == 'pause' and state in ('queued', 'running'):
+                job['state'] = 'paused' if state == 'queued' else 'pausing'
+            elif action == 'cancel' and state in ('queued', 'running', 'pausing', 'paused', 'partial', 'failed'):
+                job['state'] = 'cancelling' if state in ('running', 'pausing') else 'cancelled'
+                if job['state'] == 'cancelled':
+                    self.operations.pop(jid, None)
+            elif action == 'resume' and state in ('paused', 'partial', 'failed'):
+                if job['params'].get('profile') != profile:
+                    raise ValueError('请切回此下载任务的机器人连接，再继续下载')
+                job['state'] = 'queued'
+                self.states[jid] = self.states.pop(jid)
+                self._schedule()
+            else:
+                raise ValueError('任务状态已变化，请查看最新进度')
+            return dict(job)
+
+    def busy(self):
+        with self.lock:
+            return any(job['state'] in self.ACTIVE for job in self.states.values())
+
+    def list(self):
+        with self.lock:
+            return [dict(job) for job in self.states.values()]
 
     def get(self, jid):
         with self.lock:
@@ -440,6 +494,15 @@ class Jobs:
     def latest(self):
         with self.lock:
             return dict(self.states[next(reversed(self.states))]) if self.states else None
+
+    def shutdown(self):
+        with self.lock:
+            for job in self.states.values():
+                if job['state'] == 'queued':
+                    job['state'] = 'cancelled'
+                if job['state'] in ('running', 'pausing') and job['name'] == '下载原始数据':
+                    job['state'] = 'cancelling'
+        self.executor.shutdown(wait=True, cancel_futures=True)
 
 
 def save_image(store, record_id, content, label, kind, remote_key=None):
@@ -590,7 +653,8 @@ def inside(root, pieces):
     return path
 
 
-def inventory(source, parent, files, problems, directories):
+def inventory(source, parent, files, problems, directories, progress):
+    progress()
     try:
         entries = source.list(parent)
         directories.append(parent)
@@ -599,6 +663,7 @@ def inventory(source, parent, files, problems, directories):
         return
     used_names = Counter(x.name.casefold() for x in entries)
     for entry in sorted(entries, key=lambda x: x.name):
+        progress()
         parts = (*parent, entry.name)
         try:
             component(entry.name)
@@ -608,14 +673,15 @@ def inventory(source, parent, files, problems, directories):
             problems.append((parts, entry.size, '路径不支持', str(error)))
             continue
         if stat.S_ISDIR(entry.mode):
-            inventory(source, parts, files, problems, directories)
+            inventory(source, parts, files, problems, directories, progress)
         elif stat.S_ISREG(entry.mode):
             files.append((parts, entry))
+            progress(found=len(files))
         else:
             problems.append((parts, entry.size, '已跳过', '符号链接或非常规文件'))
 
 
-def transfer(source, parts, entry, target, work, journal):
+def transfer(source, parts, entry, target, work, journal, progress, transferred):
     key = '/'.join(parts)
     tmp = inside(work, (hashlib.sha256(key.encode()).hexdigest() + '.part',))
     previous = journal.execute('SELECT size,mtime,done,local_time FROM files WHERE key=?', (key,)).fetchone()
@@ -638,11 +704,13 @@ def transfer(source, parts, entry, target, work, journal):
         if entry.size - offset > 512 * 1024 and isinstance(source, SftpSource):
             read.prefetch(file_size=entry.size, max_concurrent_requests=16)
         while offset + downloaded < entry.size:
+            progress()
             data = read.read(min(512 * 1024, entry.size - offset - downloaded))
             if not data:
                 break
             out.write(data)
             downloaded += len(data)
+            progress(downloaded=transferred + downloaded)
     if source.attr(parts).signature != entry.signature:
         tmp.unlink(missing_ok=True)
         return '暂未复制', '文件传输期间发生变化', downloaded
@@ -688,11 +756,11 @@ def download(source, store, day, target_parent, rows, all_rows, query, progress,
     work.mkdir(exist_ok=True)
     journal_path = inside(work, ('transfers.sqlite3',))
     files, directories, problems = [], [], []
-    progress(stage='计算文件数和大小', path=display_path(root))
+    progress(stage='计算文件数和大小', path=display_path(root), found=0)
     if rows is None:
         if not stat.S_ISDIR(source.attr((day,)).mode):
             raise ValueError('所选远端日期不是普通目录')
-        inventory(source, (day,), files, problems, directories)
+        inventory(source, (day,), files, problems, directories, progress)
         selected = all_rows
     else:
         selected = rows
@@ -701,10 +769,11 @@ def download(source, store, day, target_parent, rows, all_rows, query, progress,
                 component(folder)
                 if not stat.S_ISDIR(source.attr((day, folder)).mode):
                     raise ValueError('原始记录不是普通目录')
-                inventory(source, (day, folder), files, problems, directories)
+                inventory(source, (day, folder), files, problems, directories, progress)
             except (OSError, ValueError) as error:
                 problems.append(((day, folder), 0, '无法读取', str(error)))
     for parts in directories:
+        progress()
         try:
             inside(root, parts).mkdir(parents=True, exist_ok=True)
         except (OSError, ValueError) as error:
@@ -718,11 +787,12 @@ def download(source, store, day, target_parent, rows, all_rows, query, progress,
         journal.execute('CREATE TABLE IF NOT EXISTS files(key TEXT PRIMARY KEY,size INT,mtime INT,done INT,local_time INT)')
         interrupted = 0
         for index, (parts, entry) in enumerate(files, 1):
+            progress()
             try:
                 if interrupted >= 3:
                     status, message = '等待补传', '连接已连续出错，重试后继续'
                 else:
-                    status, message, amount = transfer(source, parts, entry, inside(root, parts), work, journal)
+                    status, message, amount = transfer(source, parts, entry, inside(root, parts), work, journal, progress, transferred)
                     transferred += amount
                     interrupted = 0
             except (ConnectionError, TimeoutError, paramiko.SSHException, EOFError) as error:
@@ -744,6 +814,7 @@ def download(source, store, day, target_parent, rows, all_rows, query, progress,
     linked = {row['source'] for row in selected if row['source']}
     manifest = []
     for row in selected:
+        progress()
         source_name = row['source']
         states = known.get(source_name)
         status = '缺少机器人原始目录' if not source_name else '未找到原始目录'
@@ -754,6 +825,7 @@ def download(source, store, day, target_parent, rows, all_rows, query, progress,
         if not source_name or rows is not None:
             for evidence in row['evidence']:
                 if evidence['kind'] == '现场':
+                    progress()
                     try:
                         time_label = row['occurred'][11:19].replace(':', '-')
                         suffix = Path(evidence['file']).suffix
@@ -770,11 +842,29 @@ def download(source, store, day, target_parent, rows, all_rows, query, progress,
         for unlinked in sorted(set(known) - linked):
             status = '有未完成项' if set(known[unlinked]) - {'已下载', '已校验，跳过'} else '已保存'
             manifest.append(['', '', '', '未关联现场记录', '', unlinked, f'{day}/{unlinked}', status, '', ''])
-    atomic_write(root / '记录清单.csv', csv_data(('测试序号', '任务序号', '时间', '现场结果', '失败原因／异常类型', '源目录', '机器人原始目录（相对路径）', '下载状态', '照片原名／说明', '现场附件'), manifest))
-    atomic_write(root / '文件清单.csv', csv_data(('相对路径', '字节', '状态', '说明'),
-                 (('/'.join(parts), size, status, info) for parts, size, status, info in file_results)))
+    progress(stage='保存下载清单')
+    manifests = (
+        ('记录清单.csv', csv_data(('测试序号', '任务序号', '时间', '现场结果', '失败原因／异常类型', '源目录',
+                              '机器人原始目录（相对路径）', '下载状态', '照片原名／说明', '现场附件'), manifest)),
+        ('文件清单.csv', csv_data(('相对路径', '字节', '状态', '说明'),
+                              (('/'.join(parts), size, status, info) for parts, size, status, info in file_results))),
+    )
+    manifest_names = []
+    replacements = []
+    for name, data in manifests:
+        path = root / name
+        try:
+            atomic_write(path, data)
+        except PermissionError:
+            if not path.is_file():
+                raise
+            alternate = f'{path.stem}_新版_{uuid4().hex[:8]}{path.suffix}'
+            atomic_write(root / alternate, data)
+            replacements.append(f'{name}无法覆盖，已另存为 {alternate}')
+            name = alternate
+        manifest_names.append(name)
     members = [('/'.join(parts)) for parts, _, status, _ in file_results if status in ('已下载', '已校验，跳过')]
-    members.extend(['记录清单.csv', '文件清单.csv'])
+    members.extend(manifest_names)
     members.extend(m[-1] for m in manifest if m[-1])
     atomic_write(work / 'members.json', json.dumps({'files': members, 'directories': ['/'.join(p) for p in directories]},
                                                    ensure_ascii=False).encode())
@@ -782,7 +872,8 @@ def download(source, store, day, target_parent, rows, all_rows, query, progress,
     missing = sum(not row['source'] for row in selected) if rows is not None else 0
     return {'stage': '下载清单已保存', 'path': display_path(root), 'done': len(files), 'error_count': errors,
             'downloaded': transferred, 'reused': sum(r[2] == '已校验，跳过' for r in file_results),
-            'message': f'当天待确认 {waiting} 条 · 筛选结果中无源目录 {missing} 条 · 文件问题 {errors} 项'}
+            'message': ' · '.join([f'当天待确认 {waiting} 条 · 筛选结果中无源目录 {missing} 条 · 文件问题 {errors} 项',
+                                   *replacements])}
 
 
 def zip_download(path, progress):
