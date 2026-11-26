@@ -6,6 +6,7 @@ import io
 import json
 import re
 import zipfile
+from collections import Counter
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -24,7 +25,18 @@ FIELDS = ('occurred task_number pick_slot place_slot pick_method place_method co
 PHASE = 'name pick_method place_method conditions started'.split()
 OPTIONS = {'xlsx', 'csv', 'pdf', 'photos', 'portable'}
 KEY = re.compile(r'[a-f0-9]{32}\Z')
-PICTURE = re.compile(r'图片/[0-9]{4}-[0-9]{2}-[0-9]{2}/[0-9]+_[0-9]+_[a-f0-9]{64}\.(?:jpg|png|webp)\Z')
+LEGACY_PICTURE = re.compile(r'图片/[0-9]{4}-[0-9]{2}-[0-9]{2}/[0-9]+_[0-9]+_[a-f0-9]{64}\.(?:jpg|png|webp)\Z')
+
+PHOTO_TYPES = {'现场':'现场', 'pick':'抓取', 'place':'放置感知'}
+PHOTO_EXTENSIONS = {'jpg':'JPEG','png':'PNG','webp':'WEBP'}
+PHOTO_SUFFIX = re.compile(r'\d{2,}\.(?:jpg|png|webp)\Z', re.ASCII)
+DIGEST = re.compile(r'[a-f0-9]{64}\Z')
+
+
+def photo_prefix(day, seq, task, occurred, kind):
+    task = re.sub(r'[^0-9A-Za-z\u4e00-\u9fff-]+', '-', task[:24]).strip('-') or '未填'
+    time = datetime.fromisoformat(occurred).strftime('%H-%M-%S')
+    return f"图片/{day}/记录{seq:03d}_任务{task}_{time}_{PHOTO_TYPES.get(kind, '其他')}_"
 
 
 def encoded(value):
@@ -97,22 +109,30 @@ def package(store, query, source=None):
                 archive.writestr(name, build_export(ext, store, scope, rows, filters, photo_ids))
         photo_rows = []
         if 'photos' in parts:
+            ordinals = Counter()
             for row, photo in evidence:
                 path = store.images / photo['file']
+                metadata = (row['day'],row['seq'],row['task_number'],row['occurred'][:19].replace('T',' '),
+                            row['pick_slot'].replace('-', '\u2011'),row['place_slot'].replace('-', '\u2011'),
+                            PHOTO_TYPES.get(photo['kind'], '其他'),photo['label'])
                 if not path.is_file():
-                    photo_rows.append((row['day'],row['seq'],photo['label'],'','本机照片缺失'))
+                    photo_rows.append((*metadata,'','本机照片缺失'))
                     continue
                 data = path.read_bytes()
                 ext = path.suffix.lower().lstrip('.')
-                if ext not in ('jpg', 'png', 'webp'):
+                if ext not in PHOTO_EXTENSIONS:
                     raise ValueError('存在不支持的照片格式')
                 digest = sha(data)
-                name = f"图片/{row['day']}/{row['seq']}_{photo['id']}_{digest}.{ext}"
+                prefix = photo_prefix(row['day'], row['seq'], row['task_number'], row['occurred'], photo['kind'])
+                key = prefix.casefold()
+                ordinals[key] += 1
+                name = f'{prefix}{ordinals[key]:02d}.{ext}'
                 archive.writestr(name,data)
-                photo_rows.append((row['day'],row['seq'],photo['label'],name,'已收录'))
+                photo_rows.append((*metadata,name,'已收录'))
                 by_row.setdefault(row['id'], []).append(dict(path=name, sha256=digest, label=photo['label'], kind=photo['kind'],
                                                            export_selected=bool(photo['export_selected'])))
-            archive.writestr('图片清单.csv', csv_data(('日期','序号','说明','包内路径','状态'),photo_rows))
+            archive.writestr('图片清单.csv', csv_data(('日期','序号','任务序号','记录时间','取箱格位（行-列-层）','放箱格位（行-列-层）',
+                                                           '照片类型','说明','包内路径','状态'),photo_rows))
         if 'portable' in parts:
             label = query.get('label','').strip() or '测试台账'
             with store.connect() as conn:
@@ -124,7 +144,7 @@ def package(store, query, source=None):
                 phase = {k:phases[row['phase_id']][k] for k in PHASE}
                 records.append(dict(id=ref['external_id'] if ref else row['id'], seq=ref['original_seq'] if ref else row['seq'],
                                     day=row['day'], fields=fields, phase=phase, photos=by_row.get(row['id'],[])))
-            archive.writestr(MANIFEST,encoded(dict(format='box-test-delivery',version=1,
+            archive.writestr(MANIFEST,encoded(dict(format='box-test-delivery',version=2,
                                                   origin=source or origin(store), label=label[:100], records=records)))
             if len(records)>10000 or len(archive.infolist())>12000 or sum(item.file_size for item in archive.infolist()) > MAX_UNPACKED:
                 raise ValueError('交接包解压后太大，请缩短日期范围或减少照片')
@@ -156,7 +176,7 @@ def parse(body):
             if MANIFEST not in names:
                 raise ValueError('此 ZIP 没有可导入数据；请重新导出并勾选「可导入数据」')
             doc = json.loads(archive.read(MANIFEST))
-            if doc['format']!='box-test-delivery' or type(doc['version']) is not int or doc['version']!=1:
+            if doc['format']!='box-test-delivery' or type(doc['version']) is not int or doc['version'] not in (1,2):
                 raise ValueError('不支持的交接包版本')
             if not KEY.fullmatch(doc['origin']):
                 raise ValueError('无效的台账来源')
@@ -195,14 +215,24 @@ def parse(body):
                     text(photo['kind'],30)
                     if type(photo.get('export_selected', True)) is not bool:
                         raise ValueError('照片导出标记无效')
-                    if path not in names or not PICTURE.fullmatch(path) or digest!=Path(path).stem.rsplit('_',1)[-1]:
+                    if doc['version'] == 1:
+                        valid_path = LEGACY_PICTURE.fullmatch(path) and digest == Path(path).stem.rsplit('_',1)[-1]
+                    else:
+                        prefix = photo_prefix(day, seq, fields['task_number'], fields['occurred'], photo['kind'])
+                        valid_path = path.startswith(prefix) and PHOTO_SUFFIX.fullmatch(path[len(prefix):])
+                    if path not in names or not valid_path or not DIGEST.fullmatch(digest):
                         raise ValueError('照片路径或校验码无效')
-                    if path not in blobs:
+                    if path in blobs:
+                        if sha(blobs[path]) != digest:
+                            raise ValueError('照片校验码不一致')
+                    else:
+                        if not 0 < archive.getinfo(path).file_size <= 15_000_000:
+                            raise ValueError('照片过大或照片为空')
                         data = archive.read(path)
-                        if not data or len(data)>15_000_000 or sha(data)!=digest:
-                            raise ValueError('照片过大或文件校验失败')
+                        if sha(data)!=digest:
+                            raise ValueError('照片文件校验失败')
                         with Image.open(io.BytesIO(data)) as image:
-                            if image.format != {'jpg':'JPEG','png':'PNG','webp':'WEBP'}[Path(path).suffix[1:]] or image.width*image.height>30_000_000:
+                            if image.format != PHOTO_EXTENSIONS[Path(path).suffix[1:]] or image.width*image.height>30_000_000:
                                 raise ValueError('照片格式或尺寸无效')
                             image.verify()
                         blobs[path] = data

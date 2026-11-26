@@ -322,7 +322,8 @@ class Application:
         if selected is not None and not any(r['source'] for r in selected):
             return download(None,store,day,destination,selected,rows,query,progress,
                             namespace=endpoint.key if endpoint.key != Endpoint().key else '')
-        with self.source(endpoint,password) as source:
+        reader = self.source(endpoint,password) if self.replay else robot(password,endpoint,parallel=True)
+        with reader as source:
             return download(source,store,day,destination,selected,rows,query,progress,
                             namespace=endpoint.key if endpoint.key != Endpoint().key else '')
 

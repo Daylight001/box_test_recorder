@@ -315,6 +315,11 @@ async function openRecord(id) {
 
 function bytes(count) { return count>=1048576 ? `${(count/1048576).toFixed(1)} MB` : `${(count/1024).toFixed(1)} KB`; }
 
+function remainingTime(seconds) {
+  const minutes = Math.ceil(seconds / 60);
+  return seconds < 60 ? '不到 1 分钟' : minutes < 60 ? `约 ${minutes} 分钟` : `约 ${Math.floor(minutes/60)} 小时 ${minutes%60} 分钟`;
+}
+
 function renderJob() {
   $('photos').disabled = jobRequestPending || (!queueAvailable && isActive()) || jobs.some(job=>job.name==='读取机器人照片' && jobActive(job));
   updateDownloadButton();
@@ -331,9 +336,18 @@ function renderJob() {
     const title = [job.name, day, outcomeLabel(range), timeRange, selected_count != null && `${selected_count} 条记录`, record && `记录 ID ${record}`].filter(Boolean).join(' · ');
     const status = {queued:'排队中', running:'运行中', pausing:'正在暂停', paused:'已暂停', cancelling:'正在取消', cancelled:'已取消', done:'已完成', partial:'部分完成', failed:'失败'}[state];
     const progress = job.total ? `${job.done}/${job.total} 项` : job.stage==='计算文件数和大小' ? `已发现 ${job.found || 0} 个文件` : '';
-    const detail = [status, job.stage, progress, job.downloaded && `本次传输 ${bytes(job.downloaded)}`, job.error_count && `${job.error_count} 项待处理`, job.message].filter(Boolean).join(' · ');
+    const byteProgress = download && job.bytes > 0 && Number.isFinite(job.processed_bytes);
+    const moving = state==='running' && byteProgress && job.stage==='下载原始文件' && job.speed > 0;
+    const remaining = moving && !job.error_count && job.processed_bytes < job.bytes
+      ? `预计剩余 ${remainingTime((job.bytes-job.processed_bytes)/job.speed)}` : '';
+    const detail = [status, job.priority && state==='queued' && '优先排队',
+      job.resume_after_priority && state==='queued' && '等待优先任务结束后续传', job.stage, progress,
+      byteProgress && `${bytes(job.processed_bytes)} / ${bytes(job.bytes)}`,
+      !byteProgress && job.downloaded && `本次传输 ${bytes(job.downloaded)}`,
+      moving && `${bytes(job.speed)}/s`, remaining, job.error_count && `${job.error_count} 项待处理`, job.message].filter(Boolean).join(' · ');
     const button = (action,label)=>`<button type="button" data-job="${html(job.id)}" data-action="${action}" ${jobRequestPending?'disabled':''}>${label}</button>`;
     const actions = [];
+    if (queueAvailable && download && state==='queued' && !job.priority && Number.isFinite(jobs.find(other=>other.state==='running' && other.name==='下载原始数据')?.speed)) actions.push(button('priority','优先下载'));
     if (queueAvailable && download && ['queued','running'].includes(state)) actions.push(button('pause','暂停'));
     if (download && ['paused','partial','failed'].includes(state)) actions.push(button('resume',state==='paused'?'继续':'重试补传'));
     if (queueAvailable && download && ['queued','running','pausing','paused','partial','failed'].includes(state)) actions.push(button('cancel','取消下载'));
@@ -341,7 +355,7 @@ function renderJob() {
     if (!jobActive(job) && state!=='paused') actions.push(button('dismiss','关闭'));
     return `<div class="job ${['failed','partial'].includes(state)?'failed':''}">
       <div><strong>${html(title)}</strong><div class="muted">${html(detail)}</div><div class="path">${html(job.path || destination)}</div>
-      ${jobActive(job) && state!=='queued' ? `<progress aria-label="${html(title)}进度" ${job.total ? `max="${job.total}" value="${job.done}"` : ''}></progress>` : ''}</div>
+      ${jobActive(job) && state!=='queued' ? `<progress aria-label="${html(title)}进度" ${byteProgress ? `max="${job.bytes}" value="${job.processed_bytes}"` : job.total ? `max="${job.total}" value="${job.done}"` : ''}></progress>` : ''}</div>
       <div class="actions">${actions.join('')}</div></div>`;
   }).join('');
   if (focused) [...bar.querySelectorAll('button')].find(b=>b.dataset.job===focused.job && b.dataset.action===focused.action)?.focus();

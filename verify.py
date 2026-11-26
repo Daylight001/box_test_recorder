@@ -9,7 +9,7 @@ from unittest.mock import patch
 import zipfile
 from pathlib import Path
 from contextlib import nullcontext
-from threading import Event
+from threading import Barrier, Event
 from time import monotonic, sleep
 
 from app import Application
@@ -20,7 +20,7 @@ from PIL import Image
 
 from model import Store, filtered, metrics, summaries
 from reports import build_export
-from robot_data import LocalSource, RecordSync, disk_path, download, photo_color_hint, save_image, scan, zip_download
+from robot_data import DownloadInterrupted, Jobs, SftpSource, LocalSource, RecordSync, disk_path, download, photo_color_hint, save_image, scan, zip_download
 
 DAY = '2026-11-19'
 TASK5 = '10-00-00-000000_1-2-3_to_1-1-2'
@@ -189,6 +189,73 @@ class Verification(unittest.TestCase):
         zipped = zip_download(result['path'],lambda **_:None)
         with zipfile.ZipFile(zipped['path']) as contents:
             self.assertEqual(contents.read(f'{DAY}/{TASK5}/raw/{folder}/image.jpg'),leaf.read_bytes())
+
+    def test_two_independent_channels_download_and_resume_the_same_batch(self):
+        for name in ('first.bin', 'second.bin'):
+            (self.source_root / DAY).mkdir(exist_ok=True)
+            (self.source_root / DAY / name).write_bytes((name.encode() * 200000))
+        ready = Barrier(2)
+        opened, prefetched = [], []
+        local = self.source
+
+        class Channel(SftpSource):
+            def list(self, parts): return local.list(parts)
+            def attr(self, parts): return local.attr(parts)
+            def open(self, parts):
+                opened.append(self.client)
+                ready.wait(timeout=4)
+                wrapped = local.open(parts)
+                class Buffered:
+                    def __enter__(self): return self
+                    def __exit__(self, *_): wrapped.close()
+                    def seek(self, offset): wrapped.seek(offset)
+                    def read(self, size): return wrapped.read(size)
+                    def prefetch(self, **options): prefetched.append(options['max_concurrent_requests'])
+                return Buffered()
+
+        source = Channel(1, auxiliary=Channel(2))
+        target = self.root/'parallel'
+        updates = []
+        def pause(**update):
+            if update.get('downloaded',0) >= 512*1024:
+                raise DownloadInterrupted
+        with self.assertRaises(DownloadInterrupted):
+            download(source,self.store,DAY,target,None,[],{},pause)
+        self.assertEqual(sorted(opened),[1,2])
+        self.assertEqual(prefetched,[16,16])
+        resumed = download(local,self.store,DAY,target,None,[],{},lambda **update: updates.append(update))
+        root = Path(resumed['path'])
+        total = sum(path.stat().st_size for path in (self.source_root / DAY).iterdir())
+        self.assertGreater(resumed['downloaded'],0)
+        self.assertLess(resumed['downloaded'],total)
+        self.assertEqual(max(u.get('processed_bytes',0) for u in updates),total)
+        for path in (self.source_root / DAY).iterdir():
+            self.assertEqual((root / DAY / path.name).read_bytes(),path.read_bytes())
+
+    def test_priority_download_resumes_previous_job_automatically(self):
+        jobs, entered, proceed = Jobs(), Event(), Event()
+        order = []
+        def first(progress):
+            order.append('long')
+            if len(order)==1:
+                entered.set()
+                if not proceed.wait(4):
+                    raise TimeoutError('test queue was not released')
+                progress()
+        try:
+            long_id = jobs.submit('下载原始数据',first)['id']
+            self.assertTrue(entered.wait(4))
+            small = jobs.submit('下载原始数据',lambda _: order.append('short'))
+            jobs.control_download(small['id'],'priority',None)
+            proceed.set()
+            deadline = monotonic() + 4
+            while monotonic() < deadline and jobs.get(long_id)['state']!='done':
+                sleep(.01)
+            self.assertEqual(jobs.get(long_id)['state'],'done')
+            self.assertEqual(order,['long','short','long'])
+        finally:
+            proceed.set()
+            jobs.shutdown()
 
     def test_download_queue_pauses_mid_file_and_resumes_after_next_task(self):
         sample = self.fixture(TASK5, '05') / 'raw' / 'sample.bin'
@@ -617,6 +684,53 @@ class Verification(unittest.TestCase):
             self.store.save({**self.form('10:05:00','09'),'photo_flags':{str(grab):False}},other)
         self.store.save({**form,'photo_flags':{str(grab):False}},rid)
         self.assertEqual(included(),['现场照片'])
+
+    def test_delivery_photo_names_and_legacy_import(self):
+        rid = self.store.save(self.form('11:54:15','05'))
+        blank = self.store.save({**self.form('12:03:14','09'), 'task_number':''})
+        image = io.BytesIO()
+        Image.new('RGB',(16,16),'yellow').save(image,'PNG')
+        data = image.getvalue()
+        for number in (1,2):
+            save_image(self.store,rid,data,f'照片 {number}','现场')
+        save_image(self.store,rid,data,'抓取照片','pick','pick/1')
+        save_image(self.store,blank,data,'放置感知照片','place','place/1')
+        _, _, bundled = package(self.store,{'day':DAY,'parts':'photos,portable','all_photos':'1'})
+        document, photos = parse(bundled)
+        expected = ('记录001_任务05_11-54-15_现场_01.png','记录001_任务05_11-54-15_现场_02.png',
+                    '记录001_任务05_11-54-15_抓取_01.png','记录002_任务未填_12-03-14_放置感知_01.png')
+        self.assertEqual(set(photos),{f'图片/{DAY}/{name}' for name in expected})
+        with zipfile.ZipFile(io.BytesIO(bundled)) as archive:
+            manifest = list(csv.DictReader(io.StringIO(archive.read('图片清单.csv').decode('utf-8-sig'))))
+        self.assertEqual((manifest[0]['任务序号'],manifest[0]['记录时间'],manifest[0]['取箱格位（行-列-层）']),
+                         ('05',DAY+' 11:54:15','1\u20112\u20113'))
+        self.assertEqual({row['包内路径'] for row in manifest},set(photos))
+
+        def repack(legacy=False, corrupt=False):
+            copy = json.loads(json.dumps(document))
+            copy['version'] = 1 if legacy else 2
+            out = io.BytesIO()
+            with zipfile.ZipFile(out,'w') as archive:
+                for record in copy['records']:
+                    for index, photo in enumerate(record['photos'],1):
+                        content = photos[photo['path']]
+                        if legacy:
+                            photo['path'] = f"图片/{record['day']}/{record['seq']}_{index}_{photo['sha256']}.png"
+                        archive.writestr(photo['path'],content + (b'changed' if corrupt else b''))
+                archive.writestr(MANIFEST,json.dumps(copy))
+            return out.getvalue()
+
+        incoming = Deliveries(self.root/'receiver')
+        target = Store(self.root/'local')
+        old_bundle = repack(legacy=True)
+        preview = incoming.accept(old_bundle,None,target)
+        incoming.accept(old_bundle,preview['token'],target)
+        preview = incoming.accept(bundled,None,target)
+        self.assertEqual((preview['duplicates'],preview['conflicts']),(2,0))
+        incoming.accept(bundled,preview['token'],target)
+        self.assertEqual(sum(len(r['evidence']) for r in incoming.store(preview['origin']).rows(DAY)),4)
+        with self.assertRaisesRegex(ValueError,'照片文件校验失败'):
+            parse(repack(corrupt=True))
 
     def test_materials_rejects_read_only_and_invalid_zip(self):
         self.store.save(self.form('10:00:00','05'))

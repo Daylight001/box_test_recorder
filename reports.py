@@ -209,28 +209,34 @@ def pdf(store, day, rows, query, evidence):
         story += [p('未纳入正式统计的其他记录','heading'), table(['序号','时间／格位（行-列-层）','现场结果与机器人信息'],
                   ([r['seq'], f"{row_time(r)}\n{r['pick_slot']} → {r['place_slot']}",
                     pdf_issue_detail(r) + (f"\n备注：{r['notes']}" if r['notes'] else '')] for r in supplemental_rows), [55,145,304])]
-    photos = []
+    photo_groups = {}
     for row, item in evidence:
+        photo_groups.setdefault(row['id'], (row, []))[1].append(item)
+    if photo_groups:
+        story.append(p('照片证据','heading'))
+    for row, items in photo_groups.values():
         task = f" · 任务 {row['task_number']}" if row['task_number'] else ''
         caption = p(f"第 {row['seq']} 条{task} · {RECORD_USAGES[row['record_usage']]} · 记录时间 {row['occurred'][:19].replace('T', ' ')}\n"
                     f"取箱 → 放箱（行-列-层）：{row['pick_slot'] or '未填写'} → {row['place_slot'] or '未填写'}\n"
                     f"当前箱色／下层箱色：{row['color']}／{row['lower_report']}", 'muted')
-        try:
-            with Image.open(store.images / item['file']) as source_image:
-                frame = ImageOps.exif_transpose(source_image).convert('RGB')
-                frame.thumbnail((1150,800))
-                compressed = io.BytesIO()
-                frame.save(compressed, 'JPEG',quality=82)
-                compressed.seek(0)
-                max_w, max_h = 338, 199
-                scale = min(max_w/frame.width,max_h/frame.height)
-                photos.append([caption, p(item['label'], 'muted'),
-                               ReportImage(compressed,width=frame.width*scale,height=frame.height*scale,hAlign='LEFT'),Spacer(1,9)])
-        except OSError:
-            photos.append([caption, p(f"图片无法读取 · {item['label']}", 'muted'), Spacer(1,9)])
-    if photos:
-        story.append(KeepTogether([p('照片证据','heading'), *photos[0]]))
-        story.extend(KeepTogether(block) for block in photos[1:])
+        details = [p(f'{label}：{row[key]}', 'muted')
+                   for key, label in (('description', '现场说明'), ('notes', '备注')) if (row.get(key) or '').strip()]
+        for index, item in enumerate(items, 1):
+            block = [caption, *details] if index == 1 else []
+            label = f"{row['day']} · 记录 {row['seq']} · 照片 {index}/{len(items)} · {item['label']}"
+            try:
+                with Image.open(store.images / item['file']) as source_image:
+                    frame = ImageOps.exif_transpose(source_image).convert('RGB')
+                    frame.thumbnail((1150,800))
+                    compressed = io.BytesIO()
+                    frame.save(compressed, 'JPEG',quality=82)
+                    compressed.seek(0)
+                    scale = min(338/frame.width,199/frame.height)
+                    block.extend([p(label, 'muted'),
+                                  ReportImage(compressed,width=frame.width*scale,height=frame.height*scale,hAlign='LEFT')])
+            except OSError:
+                block.append(p(f'图片无法读取 · {label}', 'muted'))
+            story.append(KeepTogether([*block, Spacer(1,9)]))
 
     def footer(canvas, document):
         canvas.setFont(font,8)

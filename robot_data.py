@@ -60,9 +60,10 @@ def component(name):
 
 
 class SftpSource:
-    def __init__(self, client, root=ROBOT_ROOT):
+    def __init__(self, client, root=ROBOT_ROOT, auxiliary=None):
         self.client = client
         self.root = root
+        self.auxiliary = auxiliary
 
     def list(self, parts):
         return [remote_attr(x.filename, x) for x in self.client.listdir_attr(self.path(parts))]
@@ -130,7 +131,7 @@ def ssh_client(password, endpoint=None):
 
 
 @contextmanager
-def robot(password, endpoint=None):
+def robot(password, endpoint=None, parallel=False):
     with ssh_client(password, endpoint) as client, client.open_sftp() as sftp:
         sftp.get_channel().settimeout(18)
         root = endpoint.root if endpoint else ROBOT_ROOT
@@ -138,7 +139,16 @@ def robot(password, endpoint=None):
             # The cloud gateway resolves the instance through a path stat before directory enumeration.
             if not stat.S_ISDIR(sftp.stat(root).st_mode or 0):
                 raise ValueError('执行记录父路径不是目录')
-        yield SftpSource(sftp, root)
+        with ExitStack() as channels:
+            auxiliary = None
+            if parallel:
+                try:
+                    extra = channels.enter_context(client.open_sftp())
+                    extra.get_channel().settimeout(18)
+                    auxiliary = SftpSource(extra, root)
+                except (OSError, EOFError, paramiko.SSHException):
+                    pass
+            yield SftpSource(sftp, root, auxiliary)
 
 
 REMOTE_SNAPSHOT = r"""
@@ -427,12 +437,14 @@ class Jobs:
     def _drain(self):
         while True:
             with self.lock:
-                job = next((state for state in self.states.values() if state['state'] == 'queued'), None)
+                job = max((state for state in self.states.values() if state['state'] == 'queued'),
+                          key=lambda state: (state.get('priority', 0), state.get('resume_after_priority', False)), default=None)
                 if job is None:
                     self.worker_queued = False
                     return
+                job.pop('resume_after_priority', None)
                 job.update(state='running', stage='', found=0, done=0, total=0, bytes=0,
-                           downloaded=0, error_count=0, message='')
+                           downloaded=0, processed_bytes=0, speed=0, priority=0, error_count=0, message='')
                 operation = self.operations[job['id']]
 
             def progress(**values):
@@ -450,9 +462,14 @@ class Jobs:
                 payload, outcome = {'message': f'{type(error).__name__} · {error}'}, 'failed'
             with self.lock:
                 if job['state'] in ('pausing', 'cancelling') and outcome not in ('done', 'partial'):
-                    job['state'] = 'paused' if job['state'] == 'pausing' else 'cancelled'
+                    if job['state'] == 'pausing' and job.pop('yield_to_priority', False):
+                        job.update(state='queued', resume_after_priority=True)
+                    else:
+                        job.pop('yield_to_priority', None)
+                        job['state'] = 'paused' if job['state'] == 'pausing' else 'cancelled'
                 else:
-                    job.update(state=outcome, **payload)
+                    job.pop('yield_to_priority', None)
+                    job.update(state=outcome, speed=0, **payload)
                 if job['state'] in ('done', 'cancelled'):
                     self.operations.pop(job['id'], None)
 
@@ -462,7 +479,13 @@ class Jobs:
             if not job or job['name'] != '下载原始数据':
                 raise ValueError('找不到下载任务')
             state = job['state']
-            if action == 'pause' and state in ('queued', 'running'):
+            if action == 'priority' and state == 'queued':
+                job['priority'] = max((item.get('priority', 0) for item in self.states.values()), default=0) + 1
+                for running in self.states.values():
+                    if running['state'] == 'running' and running['name'] == '下载原始数据':
+                        running.update(state='pausing', yield_to_priority=True)
+                        break
+            elif action == 'pause' and state in ('queued', 'running'):
                 job['state'] = 'paused' if state == 'queued' else 'pausing'
             elif action == 'cancel' and state in ('queued', 'running', 'pausing', 'paused', 'partial', 'failed'):
                 job['state'] = 'cancelling' if state in ('running', 'pausing') else 'cancelled'
@@ -701,7 +724,7 @@ def transfer(source, parts, entry, target, work, journal, progress, transferred)
     downloaded = 0
     with source.open(parts) as read, tmp.open('ab') as out:
         read.seek(offset)
-        if entry.size - offset > 512 * 1024 and isinstance(source, SftpSource):
+        if entry.size - offset > 32 * 1024 and isinstance(source, SftpSource):
             read.prefetch(file_size=entry.size, max_concurrent_requests=16)
         while offset + downloaded < entry.size:
             progress()
@@ -780,29 +803,79 @@ def download(source, store, day, target_parent, rows, all_rows, query, progress,
             problems.append((parts, 0, '无法创建目录', str(error)))
     total_bytes = sum(entry.size for _, entry in files)
     progress(stage='下载原始文件', total=len(files), bytes=total_bytes, error_count=len(problems))
-    file_results = []
+    channels = [source]
+    if isinstance(source, SftpSource) and source.auxiliary and len(files) >= 2:
+        channels.append(source.auxiliary)
     transferred = 0
     errors = len(problems)
+    processed_bytes = 0
+    pending = iter(enumerate(files))
+    results = {}
+    inflight = [0] * len(channels)
+    lock = Lock()
+    sampled_at, sampled_bytes, speed = monotonic(), 0, 0.0
+
     with closing(sqlite3.connect(journal_path)) as journal:
         journal.execute('CREATE TABLE IF NOT EXISTS files(key TEXT PRIMARY KEY,size INT,mtime INT,done INT,local_time INT)')
+        journal.commit()
+
+    def publish():
+        nonlocal sampled_at, sampled_bytes, speed
+        current_bytes = transferred + sum(inflight)
+        now = monotonic()
+        if now - sampled_at >= 1:
+            current_rate = max(0, current_bytes - sampled_bytes) / (now - sampled_at)
+            speed = current_rate if not speed else speed * 0.65 + current_rate * 0.35
+            sampled_at, sampled_bytes = now, current_bytes
+        progress(done=len(results), downloaded=current_bytes, error_count=errors,
+                 processed_bytes=min(total_bytes, processed_bytes + sum(inflight)), speed=round(speed))
+
+    def copy_files(channel_index, channel):
+        nonlocal transferred, errors, processed_bytes
         interrupted = 0
-        for index, (parts, entry) in enumerate(files, 1):
-            progress()
-            try:
-                if interrupted >= 3:
-                    status, message = '等待补传', '连接已连续出错，重试后继续'
-                else:
-                    status, message, amount = transfer(source, parts, entry, inside(root, parts), work, journal, progress, transferred)
-                    transferred += amount
+        def report_part(downloaded=None):
+            with lock:
+                if downloaded is not None:
+                    inflight[channel_index] = downloaded
+                publish()
+        with closing(sqlite3.connect(journal_path, timeout=15)) as journal:
+            while True:
+                with lock:
+                    publish()
+                    item = next(pending, None) if interrupted < 3 else None
+                if item is None:
+                    return
+                index, (parts, entry) = item
+                try:
+                    status, message, amount = transfer(channel, parts, entry, inside(root, parts), work, journal, report_part, 0)
                     interrupted = 0
-            except (ConnectionError, TimeoutError, paramiko.SSHException, EOFError) as error:
-                interrupted += 1
-                status, message = '下载失败', str(error)
-            except (OSError, ValueError) as error:
-                status, message = '下载失败', str(error)
-            errors += int(status not in ('已下载', '已校验，跳过'))
-            file_results.append((parts, entry.size, status, message))
-            progress(done=index, downloaded=transferred, error_count=errors)
+                except (ConnectionError, TimeoutError, paramiko.SSHException, EOFError) as error:
+                    interrupted += 1
+                    status, message, amount = '下载失败', str(error), 0
+                except (OSError, ValueError) as error:
+                    status, message, amount = '下载失败', str(error), 0
+                with lock:
+                    transferred += max(amount, inflight[channel_index])
+                    inflight[channel_index] = 0
+                    if status in ('已下载', '已校验，跳过'):
+                        processed_bytes += entry.size
+                    else:
+                        errors += 1
+                    results[index] = (parts, entry.size, status, message)
+                    publish()
+
+    if len(channels) == 1:
+        copy_files(0, channels[0])
+    else:
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix='sftp') as pool:
+            workers = [pool.submit(copy_files, index, channel) for index, channel in enumerate(channels)]
+            for worker in workers:
+                worker.result()
+    for index, (parts, entry) in pending:
+        results[index] = (parts, entry.size, '等待补传', '连接已连续出错，重试后继续')
+        errors += 1
+    publish()
+    file_results = [results[index] for index in range(len(files))]
     file_results.extend(problems)
     known = defaultdict(list)
     for parts, _, status, _ in file_results:
