@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="recorder-token" content="REPLACE_CSRF">
-  <title>搬箱测试记录</title>
+  <title>机器人搬箱测试台</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
 <body>
 <header class="masthead">
-  <div class="top frame"><div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span><h1>搬箱测试记录</h1></div>
+  <div class="top frame"><div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span><h1>机器人搬箱测试台</h1></div>
     <button id="connection" class="connection" type="button"><span class="dot"></span><span id="connection-text">连接设置</span></button>
   </div>
   <nav class="frame tabs" aria-label="主导航">
@@ -57,7 +57,10 @@
     <div class="delivery-heading"><div><h2>下载与导出</h2><p class="muted" id="delivery-robot"></p></div></div>
     <div class="delivery-grid">
       <article class="delivery-panel report-panel">
-        <header class="materials-heading"><div><h3>导出测试资料</h3><p class="muted">日期和范围只选一次。可以单独导出报告，也可以打包给同事导入。</p></div><button id="import-delivery" type="button">导入交接包</button><input id="delivery-file" type="file" accept=".zip,application/zip" hidden></header>
+        <header class="materials-heading"><div><h3>导出测试资料</h3><p class="muted">日期和范围只选一次。可以单独导出报告，也可以打包给同事导入。</p></div><div class="delivery-import-control">
+            <button id="import-delivery" type="button" aria-describedby="delivery-file-tip">导入交接包</button>
+            <span id="delivery-file-tip" class="outcome-tip" role="tooltip">请选择完整的测试资料包（.zip），无需解压。工具会自动读取包内的「交接数据.json」。</span>
+          </div><input id="delivery-file" type="file" accept=".zip,application/zip" hidden></header>
         <div class="materials-form">
           <section class="materials-step" aria-labelledby="materials-range">
             <h4 id="materials-range">记录范围</h4>
@@ -85,7 +88,7 @@
               <label><input type="checkbox" name="material-part" value="pdf"><span>PDF 报告</span></label>
               <label><input type="checkbox" name="material-part" value="photos"><span>照片文件</span></label>
             </fieldset>
-            <div id="report-photos" hidden><label>照片范围<select id="photo-policy"><option value="default">异常记录的现场照片</option><option value="all">全部已保存照片</option><option value="selected">明细中已勾选的照片</option><option value="none">不附照片</option></select></label><p class="muted" id="selection-count"></p></div>
+            <div id="report-photos" hidden><label>照片范围<select id="photo-policy"><option value="default">现场照片和已标记的机器人照片</option><option value="all">全部已保存照片</option><option value="none">不附照片</option></select></label></div>
           </section>
           <section class="materials-step" aria-labelledby="materials-handoff">
             <h4 id="materials-handoff">交接选项</h4>

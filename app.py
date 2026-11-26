@@ -22,7 +22,7 @@ from connections import ConnectionSettings, Endpoint
 from model import (DIRECTIONS, FAILURE_REASONS, FILTERS, ISSUES, MODES, OUTCOMES, PICK_METHODS, PLACE_METHODS,
                    Store, candidates, capture_time, day_string, filtered, is_error, metrics, now, route_label, summaries)
 from reports import BASE_MIME, build_export
-from delivery import MAX_UPLOAD, Deliveries, package, selection
+from delivery import MAX_UPLOAD, Deliveries, delivery_evidence, package, selection
 from robot_data import Jobs, LocalSource, RecordSync, download, fetch_photos, robot, robot_snapshot, save_image, photo_color_hint
 
 STATIC = Path(__file__).resolve().parent / 'static'
@@ -140,7 +140,9 @@ class Application:
         if path == '/api/delivery-preview':
             store = self.deliveries.store(query['dataset']) if query.get('dataset') else self.store
             _, _, rows = selection(store,query)
-            return {'stats':metrics(rows)}
+            photos = [photo for _,photo in delivery_evidence(rows,query) if (store.images/photo['file']).is_file()]
+            return {'stats':metrics(rows), 'photos':{'field':sum(photo['kind']=='现场' for photo in photos),
+                                                    'robot':sum(photo['kind']!='现场' for photo in photos)}}
         day = day_string(query.get('day') or date.today().isoformat())
         if path == '/api/state':
             periods = self.store.setup(day)
@@ -426,7 +428,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     default = Path(os.environ.get('LOCALAPPDATA',str(Path.home()))) / 'FiveAges' / 'BoxTestRecorder'
-    parser = argparse.ArgumentParser(description='搬箱稳定性测试记录')
+    parser = argparse.ArgumentParser(description='机器人搬箱测试台')
     parser.add_argument('--data-dir',type=Path,default=default)
     parser.add_argument('--replay-root',type=Path,help='本地回放源，目录下放置 YYYY-MM-DD 子目录')
     parser.add_argument('--port',type=int,default=8765)
@@ -435,7 +437,7 @@ def main():
     with ThreadingHTTPServer(('127.0.0.1',args.port),Handler) as server:
         server.app = Application(args.data_dir,args.replay_root)
         url = f'http://127.0.0.1:{server.server_port}/'
-        print(f'搬箱测试记录工具 {url}\n数据保存于 {server.app.store.home}',flush=True)
+        print(f'机器人搬箱测试台 {url}\n数据保存于 {server.app.store.home}',flush=True)
         if not args.no_browser:
             threading.Timer(.4,lambda:webbrowser.open(url)).start()
         try:

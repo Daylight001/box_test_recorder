@@ -590,6 +590,34 @@ class Verification(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'无需再次导入'):
             received.accept(exported,None,self.store)
 
+    def test_photo_export_marks_are_persistent_and_limit_the_delivery(self):
+        form = self.form('10:00:00','05')
+        rid = self.store.save(form)
+        image = io.BytesIO()
+        Image.new('RGB',(16,16),'yellow').save(image,'PNG')
+        data = image.getvalue()
+        grab = save_image(self.store,rid,data,'抓取照片','pick','pick/1')
+        save_image(self.store,rid,data,'放置感知照片','place','place/1')
+        save_image(self.store,rid,data,'现场照片','现场')
+        with self.store.connect(write=True) as conn:
+            conn.execute('ALTER TABLE evidence DROP COLUMN export_selected')
+        self.store = Store(self.store.home)
+        query = {'day':DAY,'parts':'pdf,photos,portable'}
+        def included(**params):
+            _, _, body = package(self.store,{**query,**params})
+            return [p['label'] for p in parse(body)[0]['records'][0]['photos']]
+        self.assertEqual(included(),['现场照片'])
+        self.store.save({**form,'photo_flags':{str(grab):True}},rid)
+        self.store = Store(self.store.home)
+        self.assertEqual(included(),['抓取照片','现场照片'])
+        self.assertEqual(included(all_photos='1'),['抓取照片','放置感知照片','现场照片'])
+        self.assertEqual(included(images=','),[])
+        other = self.store.save(self.form('10:05:00','09'))
+        with self.assertRaisesRegex(ValueError,'不属于当前记录'):
+            self.store.save({**self.form('10:05:00','09'),'photo_flags':{str(grab):False}},other)
+        self.store.save({**form,'photo_flags':{str(grab):False}},rid)
+        self.assertEqual(included(),['现场照片'])
+
     def test_materials_rejects_read_only_and_invalid_zip(self):
         self.store.save(self.form('10:00:00','05'))
         _,_,bundle = package(self.store,{'day':DAY,'parts':'csv,pdf'})

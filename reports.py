@@ -113,7 +113,8 @@ def font_name():
 def picked_evidence(rows, image_selection):
     if image_selection is not None:
         return [(row, e) for row in rows for e in row['evidence'] if e['id'] in image_selection]
-    return [(row, e) for row in anomalies(rows) for e in row['evidence'] if e['kind'] == '现场']
+    return [(row, e) for row in rows for e in row['evidence']
+            if e['kind'] == '现场' or e.get('export_selected')]
 
 
 def proof_name(row, evidence):

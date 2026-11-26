@@ -15,7 +15,7 @@ const handledPhotos = new Set();
 const dismissedJobs = new Set(JSON.parse(sessionStorage.getItem('box-dismissed-jobs') || '[]'));
 let jobRequestPending = false;
 let syncRequest, syncDay, lastSync, syncRevision;
-const selectedPhotos = new Set();
+const photoFlags = new Map();
 
 const html = value => String(value ?? '').replace(/[&<>"']/g,ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 const outcomeLabel = value => ({'放置成功':'放置到位','放置失败':'放置未到位','放置错误':'放置未到位',
@@ -127,7 +127,6 @@ function render() {
       <td class="note">${html(r.pick_status)} / ${html(r.place_status)}</td><td class="note">${html(r.phase)}</td>
       <td><button class="record-link" aria-label="编辑第 ${r.seq} 条记录" title="编辑第 ${r.seq} 条记录">${r.outcome==='待确认'?'确认':'编辑'}</button></td></tr>`;
   }).join('');
-  updatePhotoCount();
   renderGroups();
 }
 
@@ -299,7 +298,7 @@ function renderQuick() {
 }
 
 function renderPhotos(payload) {
-  $('record-images').innerHTML = (payload.record?.evidence||[]).map(e=>`<figure><a href="/image/${e.id}" target="_blank" rel="noopener"><img src="/image/${e.id}" alt="${html(e.label)}"></a><label><input type="checkbox" data-image="${e.id}" ${selectedPhotos.has(e.id)?'checked':''}> ${html(e.label)}</label></figure>`).join('');
+  $('record-images').innerHTML = (payload.record?.evidence||[]).map(e=>`<figure><a href="/image/${e.id}" target="_blank" rel="noopener"><img src="/image/${e.id}" alt="${html(e.label)}"></a><figcaption>${html(e.label)}</figcaption>${e.kind==='pick' || e.kind==='place' ? `<label><input type="checkbox" data-image="${e.id}" ${(photoFlags.get(e.id) ?? e.export_selected) ? 'checked' : ''}> 随报告导出</label>` : '<small>现场照片默认附带</small>'}</figure>`).join('');
   const hint = payload.color_hint;
   $('color-hint').textContent = hint?.color ? `疑似${hint.color} · ${hint.message}` : hint?.message || '';
 }
@@ -308,12 +307,12 @@ async function openRecord(id) {
   const payload = id ? await api(`/api/record/${id}?${params({})}`) : {};
   if (!editDialog.open || current !== id) clearPendingPhotos();
   current = id;
+  photoFlags.clear();
   fillEditor(payload);
   notice('',false,'editor-notice');
   if (!editDialog.open) editDialog.showModal();
 }
 
-function updatePhotoCount() { $('selection-count').textContent = `已在当前窗口勾选 ${selectedPhotos.size} 张图片`; }
 function bytes(count) { return count>=1048576 ? `${(count/1048576).toFixed(1)} MB` : `${(count/1024).toFixed(1)} KB`; }
 
 function renderJob() {
@@ -448,7 +447,7 @@ const rawScope = () => document.querySelector('[name="raw-scope"]:checked').valu
 const reportMode = () => document.querySelector('[name="report-format"]:checked').value;
 const materialPresets = {xlsx:['xlsx'],csv:['csv'],pdf:['pdf'],zip:['xlsx','csv','pdf','photos','portable']};
 const materialDescriptions = {xlsx:'测试明细、统计汇总和异常明细。',csv:'测试明细，便于脚本读取和跨日合并。',
-  pdf:'适合直接阅读和分享，可附报告照片。',zip:'包含 Excel、CSV、PDF、全部已保存照片及可导入数据。',custom:'按需选择文件；多项打包成一个 ZIP。'};
+  pdf:'适合直接阅读和分享，可附报告照片。',zip:'包含 Excel、CSV、PDF、现场照片、已标记导出的机器人照片及可导入数据。',custom:'按需选择文件；多项打包成一个 ZIP。'};
 let optionalPortable = false;
 function materialParts() {
   const mode = reportMode();
@@ -635,9 +634,9 @@ async function updateReport() {
     ? '测试资料包固定包含可导入数据，收到 ZIP 的同事可直接导入。'
     : '勾选后导出 ZIP，同事可在工具里加载、筛选和统计。';
   $('delivery-label-wrap').hidden = !parts.includes('portable') || !!source;
-  $('photo-policy').querySelector('[value="selected"]').disabled = !!source;
-  if (source && $('photo-policy').value==='selected') $('photo-policy').value = 'default';
-  $('selection-count').hidden = $('photo-policy').value!=='selected';
+  const photoPolicy = $('photo-policy');
+  photoPolicy.querySelector('[value="all"]').hidden = mode!=='custom';
+  if (mode!=='custom' && photoPolicy.value==='all') photoPolicy.value = 'default';
   $('received-outcome').disabled = $('report-scope').value!=='all';
   const filteredOption = $('report-scope').querySelector('[value="filtered"]');
   filteredOption.disabled = !!source;
@@ -650,14 +649,25 @@ async function updateReport() {
   summary.textContent = '正在核对记录…';
   try {
     const query = deliveryQuery();
-    const {stats} = await api(`/api/delivery-preview?${query}`);
+    const {stats,photos} = await api(`/api/delivery-preview?${photoQuery(new URLSearchParams(query))}`);
     if (ticket!==reportRequest) return;
     button.disabled = !parts.length || !stats['总记录'];
     summary.textContent = `范围内 ${stats['总记录']} 条 · 正式测试 ${stats['纳入统计']} 条 · 调试 ${stats['调试记录']} 条 · 历史排除待核实 ${stats['历史排除']} 条`;
+    if (parts.some(part=>part==='pdf' || part==='photos') && photos) {
+      summary.textContent += ` · 附带 ${photos.field} 张现场照片、${photos.robot} 张机器人照片`;
+    }
     await renderReceived(query,ticket);
   } catch (error) {
     if (ticket===reportRequest) summary.textContent = error.message;
   }
+}
+
+function photoQuery(query) {
+  const mode = reportMode();
+  const policy = mode==='zip' ? 'default' : $('photo-policy').value;
+  if (mode==='custom' && policy==='all') query.set('all_photos','1');
+  if (policy==='none') query.set('images',',');
+  return query;
 }
 
 async function exportFile() {
@@ -667,10 +677,7 @@ async function exportFile() {
   const source = $('delivery-source');
   const label = source.value ? source.selectedOptions[0].textContent.replace(/ · [a-f0-9]{6}$/,'') : $('delivery-label').value;
   query.set('label',label);
-  const photo = reportMode()==='zip' ? 'all' : $('photo-policy').value;
-  if (photo==='all') query.set('all_photos','1');
-  if (photo==='selected') query.set('images',[...selectedPhotos].join(',') || ',');
-  if (photo==='none') query.set('images',',');
+  photoQuery(query);
   const button = $('report-export');
   button.disabled = true;
   try {
@@ -874,7 +881,7 @@ $('config-form').onsubmit = guard(async event=>{
     const entries=Object.fromEntries(new FormData(form));
     await api('/api/connection',{...entries,remember:form.elements.remember.checked});
     form.reset(); $('config-dialog').close();
-    lastSync=null; syncRevision=null; lastScanOk=false; selectedPhotos.clear(); renderJob();
+    lastSync=null; syncRevision=null; lastScanOk=false; photoFlags.clear(); renderJob();
     document.querySelectorAll('.filter').forEach(el=>el.value='');
     auto.checked = sessionStorage.getItem('box-auto-sync')!=='off';
     await load(); await scanDay(true);
@@ -903,7 +910,7 @@ $('delete-connection').onclick = guard(async()=>{
     renderConnectionHistory('');
     if (result.disconnected) {
       lastScanOk=false; lastSync=null; syncRevision=null;
-      selectedPhotos.clear();
+      photoFlags.clear();
       document.querySelectorAll('.filter').forEach(el=>el.value='');
       await load();
       syncStatus('等待连接机器人');
@@ -958,8 +965,7 @@ fields('color').onchange = ()=>{ updateCustomColor(); if (! $('custom-color').hi
 $('record-images').onchange = event=>{
   const id=Number(event.target.dataset.image);
   if (!id) return;
-  if (event.target.checked) selectedPhotos.add(id); else selectedPhotos.delete(id);
-  updatePhotoCount();
+  photoFlags.set(id,event.target.checked);
 };
 $('link-record').onclick = guard(async()=>{
   await api('/api/link',{day:day(),profile:state.profile,manual:current,auto:$('link-candidate').value});
@@ -1068,6 +1074,7 @@ editor.onsubmit = guard(async event=>{
       values.color=values.color_custom.trim();
       if (!values.color) throw new Error('请填写新增颜色的名称');
     }
+    values.photo_flags = Object.fromEntries(photoFlags);
     const result=await api('/api/save',{day:day(),id:current,profile,...values});
     current=result.id;
     const failures=[];

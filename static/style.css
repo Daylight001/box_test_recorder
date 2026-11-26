@@ -244,6 +244,10 @@ dialog:has(.compact) { width: min(530px, calc(100% - 28px)); }
 .archive-panel > summary .muted { font-weight: 400; margin-inline-start: 8px; }
 .archive-panel[open] > summary, #received-records { border-top: 1px solid var(--line); }
 .materials-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.delivery-import-control { position: relative; margin-inline-start: auto; }
+.delivery-import-control .outcome-tip { left: auto; right: 0; max-width: min(280px, 72vw); }
+.delivery-import-control:hover .outcome-tip,
+.delivery-import-control:focus-within .outcome-tip { display: block; }
 .materials-fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,170px),1fr)); gap: 8px 12px; }
 #received-records .table-wrap { margin-top: 8px; max-height: 460px; overflow: auto; }
 #received-records td { vertical-align: top; }

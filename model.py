@@ -131,7 +131,8 @@ CREATE TABLE IF NOT EXISTS records (
 );
 CREATE TABLE IF NOT EXISTS evidence (
  id INTEGER PRIMARY KEY AUTOINCREMENT, record_id INTEGER NOT NULL REFERENCES records(id), label TEXT NOT NULL,
- file TEXT NOT NULL, kind TEXT NOT NULL, remote_key TEXT, UNIQUE(record_id, remote_key)
+ file TEXT NOT NULL, kind TEXT NOT NULL, remote_key TEXT,
+ export_selected INTEGER NOT NULL DEFAULT 0 CHECK(export_selected IN (0,1)), UNIQUE(record_id, remote_key)
 );
 '''
 
@@ -182,6 +183,10 @@ class Store:
             for flag in ('excluded', 'debug_confirmed'):
                 if flag not in columns:
                     conn.execute(f'ALTER TABLE records ADD COLUMN {flag} INTEGER NOT NULL DEFAULT 0 CHECK({flag} IN (0, 1))')
+
+            columns = {column['name'] for column in conn.execute('PRAGMA table_info(evidence)')}
+            if 'export_selected' not in columns:
+                conn.execute('ALTER TABLE evidence ADD COLUMN export_selected INTEGER NOT NULL DEFAULT 0 CHECK(export_selected IN (0,1))')
 
     @contextmanager
     def connect(self, write=False):
@@ -306,6 +311,12 @@ class Store:
             fields['excluded'] = int(payload['excluded'])
             if not payload['excluded']:
                 fields['debug_confirmed'] = 0
+        photo_flags = payload.get('photo_flags', {})
+        if not isinstance(photo_flags, dict) or any(not isinstance(key, str) or not key.isascii() or not key.isdecimal() or len(key)>18
+                                                   or type(value) is not bool for key,value in photo_flags.items()):
+            raise ValueError('照片导出标记无效')
+        if rid is None and photo_flags:
+            raise ValueError('请先保存照片所属记录')
         with self.connect(write=True) as conn:
             self._setup(conn, day)
             if payload.get('phase_id'):
@@ -327,6 +338,11 @@ class Store:
             if fields['outcome'] == '执行异常' and not unplaced:
                 if previous['outcome'] in ('异常', '执行异常') or legacy_unplaced(previous):
                     fields['quality'] = previous['quality']
+            for image_id, selected in photo_flags.items():
+                changed = conn.execute("UPDATE evidence SET export_selected=? WHERE id=? AND record_id=? AND kind IN ('pick','place')",
+                                       (int(selected),int(image_id),rid)).rowcount
+                if not changed:
+                    raise ValueError('机器人照片不属于当前记录，请重新打开编辑窗口')
             self._update(conn, rid, fields)
             return rid
 

@@ -60,6 +60,13 @@ def origin(store):
         return conn.execute('SELECT key FROM delivery_identity WHERE id=1').fetchone()['key']
 
 
+def delivery_evidence(rows, query):
+    if query.get('all_photos') == '1':
+        return [(row, photo) for row in rows for photo in row['evidence']]
+    images = {int(i) for i in query['images'].split(',') if i} if 'images' in query else None
+    return picked_evidence(rows, images)
+
+
 def package(store, query, source=None):
     days, filters, rows = selection(store, query)
     parts = set(query['parts'].split(','))
@@ -72,10 +79,7 @@ def package(store, query, source=None):
         for row in rows:
             row['seq'] = refs[row['id']]['original_seq']
     scope = days[0] if len(days) == 1 else f'{days[0]} 至 {days[-1]}'
-    images = {int(i) for i in query['images'].split(',') if i} if 'images' in query else None
-    if query.get('all_photos') == '1':
-        images = {photo['id'] for row in rows for photo in row['evidence']}
-    evidence = picked_evidence(rows, images) if 'photos' in parts or 'pdf' in parts else []
+    evidence = delivery_evidence(rows, query) if 'photos' in parts or 'pdf' in parts else []
     photo_ids = {photo['id'] for _, photo in evidence}
     if 'portable' in parts and 'photos' in parts:
         photos = [store.images/photo['file'] for _,photo in evidence]
@@ -106,7 +110,8 @@ def package(store, query, source=None):
                 name = f"图片/{row['day']}/{row['seq']}_{photo['id']}_{digest}.{ext}"
                 archive.writestr(name,data)
                 photo_rows.append((row['day'],row['seq'],photo['label'],name,'已收录'))
-                by_row.setdefault(row['id'], []).append(dict(path=name, sha256=digest, label=photo['label'], kind=photo['kind']))
+                by_row.setdefault(row['id'], []).append(dict(path=name, sha256=digest, label=photo['label'], kind=photo['kind'],
+                                                           export_selected=bool(photo['export_selected'])))
             archive.writestr('图片清单.csv', csv_data(('日期','序号','说明','包内路径','状态'),photo_rows))
         if 'portable' in parts:
             label = query.get('label','').strip() or '测试台账'
@@ -188,6 +193,8 @@ def parse(body):
                     digest = photo['sha256']
                     text(photo['label'],500)
                     text(photo['kind'],30)
+                    if type(photo.get('export_selected', True)) is not bool:
+                        raise ValueError('照片导出标记无效')
                     if path not in names or not PICTURE.fullmatch(path) or digest!=Path(path).stem.rsplit('_',1)[-1]:
                         raise ValueError('照片路径或校验码无效')
                     if path not in blobs:
@@ -276,8 +283,8 @@ class Deliveries:
                     if not target.is_file():
                         target.write_bytes(blobs[photo['path']])
                     photo_key = sha(encoded([photo['sha256'],photo['kind'],photo['label']]))
-                    conn.execute('INSERT OR IGNORE INTO evidence(record_id,label,file,kind,remote_key) VALUES (?,?,?,?,?)',
-                                 (local_id,photo['label'],filename,photo['kind'],photo_key))
+                    conn.execute('INSERT OR IGNORE INTO evidence(record_id,label,file,kind,remote_key,export_selected) VALUES (?,?,?,?,?,?)',
+                                 (local_id,photo['label'],filename,photo['kind'],photo_key,int(photo.get('export_selected', True))))
         if store:
             with store.connect(write=confirmation is not None) as conn:
                 update(conn)
