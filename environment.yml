@@ -1,0 +1,10 @@
+name: box-test-recorder
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.14
+  - paramiko=5.1.0
+  - pillow=13.0.0
+  - openpyxl=3.1.5
+  - reportlab=5.1.0

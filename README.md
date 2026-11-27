@@ -2,7 +2,17 @@
 
 ## 启动
 
-双击 **Start.cmd**。工具在本机打开 `http://127.0.0.1:8765/`，关闭启动窗口可停止服务。首次启动在工具目录建立独立 Python 虚拟环境，从 PyPI 安装 `requirements.txt` 中的依赖。局域网访问机器人时才需要公司网络。测试记录保存在 `%LOCALAPPDATA%\FiveAges\BoxTestRecorder`，包括 `records.sqlite3` 和 `evidence/`。停止服务后可复制整个数据目录留作备份。
+### Windows 首次配置
+
+1. 安装新版 64 位 **Miniforge**（部署验证使用 Conda 26.9.4）。解压或克隆工具源码，保留 `Start.cmd`、`Start.ps1` 和 `environment.yml`。
+2. 从开始菜单打开 **Miniforge Prompt**，进入工具所在目录。例如 `cd /d "D:\工具\box_test_recorder"`。
+3. 执行 `Start.cmd -Setup`。这一步从 **conda-forge** 安装 Python 及依赖，需要电脑能访问该软件源。看到「环境配置完成」后可关闭终端。换电脑或环境配置更新后，可在目标电脑重新执行此命令。
+
+### 日常使用
+
+双击 **Start.cmd**。工具在本机打开 `http://127.0.0.1:8765/`，关闭运行服务的窗口可停止服务。环境保存在 `%LOCALAPPDATA%\FiveAges\BoxTestRecorderRuntime`，同一 Windows 用户的源码副本共用该环境。局域网访问机器人时需要接入机器人所在网络。
+
+测试记录保存在 `%LOCALAPPDATA%\FiveAges\BoxTestRecorder`，包括 `records.sqlite3` 和 `evidence/`。停止服务后可复制整个数据目录留作备份。
 
 同一台测试电脑使用一个工具实例记录。通过「连接设置」填写机器人 IP／主机名、SSH 端口、账号和执行记录父目录，父目录下须有日期子目录及兼容的执行记录和 `task.json`。切换连接后使用独立本地记录库。初始连接参数沿用纪灵机器人，密码需自行输入。勾选「记住密码」会使用 Windows DPAPI 绑定当前系统用户保存。其他系统可使用 SSH 密钥或每次输入。首次连接需在本机 SSH `known_hosts` 中登记并核对机器人主机密钥。
 
@@ -34,7 +44,7 @@
 
 ```powershell
 .\Start.ps1 -Port 18765 -ReplayRoot '<本地 execution_records 父目录>' -DataDir '<独立回放数据目录>'
-.\.venv\Scripts\python.exe -B .\verify.py -v
+conda run --prefix "$env:LOCALAPPDATA\FiveAges\BoxTestRecorderRuntime\box-test-recorder" python -B .\verify.py -v
 ```
 
 回放仅从指定目录读取源文件。它支持与实际 SFTP 相同的扫描、下载与导出流程。自动化验证另覆盖下载中断补传、源文件版本变化、现场结果与机器人状态冲突、手工附件、下层箱色复盘字段保留及四种导出格式。
@@ -43,11 +53,11 @@
 
 `simulate_robot.py` 只需 Python 3.9+ 标准库。它生成独立的日期目录、`task.json` 和标有 `SIMULATION` 的头摄示意图。默认生成 12 次记录，逐步更新抓取和放置状态，包含抓取失败样例。放得是否到位由测试员在工具里确认。
 
-本地 PowerShell（在工具目录）
+在工具目录下的 PowerShell 运行以下命令。若当前 PowerShell 找不到 `conda`，可先打开 Miniforge Prompt，再运行 `powershell -NoProfile`。
 
 ```powershell
 $demo = Join-Path $env:LOCALAPPDATA 'FiveAges/BoxTestRecorderSimulation'
-.\.venv\Scripts\python.exe .\simulate_robot.py (Join-Path $demo 'execution_records') --count 12
+conda run --prefix "$env:LOCALAPPDATA\FiveAges\BoxTestRecorderRuntime\box-test-recorder" python .\simulate_robot.py (Join-Path $demo 'execution_records') --count 12
 .\Start.ps1 -Port 8766 -ReplayRoot (Join-Path $demo 'execution_records') -DataDir (Join-Path $demo 'app-data')
 ```
 
