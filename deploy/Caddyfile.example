@@ -1,0 +1,16 @@
+# EXAMPLE ONLY. Replace the address with the approved LAN interface and
+# use exactly the same client-facing origin in start-server.sh serve.
+# Backend: --host 127.0.0.1 --port 18444 --origin https://192.168.50.10:18443
+#          --trusted-proxy 127.0.0.1 --client-file /private/allowed-clients.txt
+{
+    auto_https disable_redirects
+}
+https://192.168.50.10:18443 {
+    bind 192.168.50.10
+    tls internal
+    reverse_proxy 127.0.0.1:18444 {
+        # The application expects one address, not an untrusted forwarding chain.
+        header_up X-Forwarded-For {http.request.remote.host}
+        header_up X-Forwarded-Proto https
+    }
+}

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import os
+import threading
 import zipfile
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -98,16 +99,32 @@ def font_name():
     name = 'RecorderChinese'
     if name in pdfmetrics.getRegisteredFontNames():
         return name
+    configured = os.environ.get('BOX_RECORDER_PDF_FONT')
     windir = Path(os.environ.get('WINDIR', 'C:/Windows')) / 'Fonts'
-    for candidate in ('msyh.ttc', 'simsun.ttc', 'simhei.ttf'):
-        path = windir / candidate
+    if configured:
+        candidates = [Path(configured).expanduser()]
+    elif os.name == 'nt':
+        candidates = [windir / filename for filename in ('msyh.ttc', 'simsun.ttc', 'simhei.ttf')]
+    else:
+        # Use TrueType outlines (Ubuntu's Noto CJK system fonts are CFF).
+        candidates = [Path('/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc'),
+                      Path.home() / '.local/share/fonts/box-test-recorder/wqy-zenhei.ttc']
+    for path in candidates:
         if path.is_file():
             try:
-                pdfmetrics.registerFont(TTFont(name, str(path), subfontIndex=0))
+                index = int(os.environ.get('BOX_RECORDER_PDF_FONT_INDEX', '0')) if configured else 0
+                if index < 0:
+                    raise ValueError('negative font index')
+                font = TTFont(name, str(path), subfontIndex=index)
+                if not all(font.face.charToGlyph.get(ord(char)) for char in '搬箱测试2026:/%（）'):
+                    raise ValueError('font lacks Chinese or Latin glyphs')
+                pdfmetrics.registerFont(font)
                 return name
-            except (OSError, ValueError, TTFError):
-                continue
-    raise ValueError('找不到可嵌入 PDF 的中文字体。请安装 Windows 简体中文字体（微软雅黑、宋体或黑体）。')
+            except (OSError, ValueError, IndexError, TTFError) as error:
+                if configured:
+                    raise ValueError('无法嵌入 BOX_RECORDER_PDF_FONT 指定的中文 TrueType 字体，请检查字体及字面索引。') from error
+    raise ValueError('找不到可嵌入 PDF 的中文字体：Ubuntu 请安装 fonts-wqy-zenhei，Windows 请安装简体中文字体，'
+                     '或用 BOX_RECORDER_PDF_FONT 指定中文 TrueType 字体。')
 
 
 def picked_evidence(rows, image_selection):
@@ -145,7 +162,15 @@ def pdf_issue_detail(row):
     return '\n'.join(lines)
 
 
+_pdf_lock = threading.Lock()
+
+
 def pdf(store, day, rows, query, evidence):
+    with _pdf_lock:
+        return _pdf(store, day, rows, query, evidence)
+
+
+def _pdf(store, day, rows, query, evidence):
     out = io.BytesIO()
     font = font_name()
     doc = SimpleDocTemplate(out, pagesize=A4, leftMargin=43, rightMargin=43, topMargin=38, bottomMargin=41,

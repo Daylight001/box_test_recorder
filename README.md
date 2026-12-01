@@ -1,6 +1,18 @@
 # 机器人搬箱测试台
 
-## 启动
+## 系统支持
+
+三种部署共用同一仓库和业务代码。请选择对应入口，不要让不同模式同时打开同一个数据目录：
+
+| 部署 | 启动入口 | 机器人原始文件 |
+|---|---|---|
+| Windows 64 位单机 | `Start.cmd`（下方 Windows 章节） | 直接写入本机选定目录 |
+| Ubuntu 单机 | `./start.sh`（下方 Ubuntu 单机章节） | 直接写入本机选定目录 |
+| Ubuntu 服务器局域网试点 | `./start-server.sh serve`（下方 Ubuntu 共享章节） | 服务器准备 ZIP，浏览器保存到测试员电脑 |
+
+Ubuntu 24.04 x86_64 已通过合成数据核心流程验收。Windows 已验证独立启动、原始文件落盘、中文 PDF 和历史台账副本。共享服务已用合成数据和模拟 SFTP 验证，物理双机和公司真机仍待验收。
+
+## Windows 单机启动
 
 ### Windows 首次配置
 
@@ -8,13 +20,53 @@
 2. 从开始菜单打开 **Miniforge Prompt**，进入工具所在目录。例如 `cd /d "D:\工具\box_test_recorder"`。
 3. 执行 `Start.cmd -Setup`。这一步从 **conda-forge** 安装 Python 及依赖，需要电脑能访问该软件源。看到「环境配置完成」后可关闭终端。换电脑或环境配置更新后，可在目标电脑重新执行此命令。
 
+### 自动配置失败时，手动安装与启动（Windows）
+
+从开始菜单打开 **Miniforge Prompt**，进入实际解压的工具目录。请把示例路径换成自己的路径，确认该目录中有 `environment.yml` 和 `app.py`。
+
+```cmd
+cd /d "D:\工具\box_test_recorder"
+conda --version
+set "BOX_RECORDER_ENV=%LOCALAPPDATA%\FiveAges\BoxTestRecorderRuntime\box-test-recorder"
+```
+
+1. 首次手动配置时创建环境，按提示确认安装。Python 和依赖版本由 `environment.yml` 统一指定，软件源仅用 `conda-forge`。
+
+   ```cmd
+   conda create --prefix "%BOX_RECORDER_ENV%" --override-channels -c conda-forge --file environment.yml
+   ```
+
+   如果自动配置已创建该环境（`%BOX_RECORDER_ENV%\conda-meta\history` 存在），改用下面的命令补齐依赖，无需删除环境。
+
+   ```cmd
+   conda install --prefix "%BOX_RECORDER_ENV%" --override-channels -c conda-forge --file environment.yml
+   ```
+
+   若仍提示无法访问 `conda-forge`，先恢复对该软件源的访问再重试。若旧版 Conda 无法读取 `environment.yml`，请使用与「Windows 首次配置」一致的新版 Miniforge。
+
+2. 检查包来源，下面的命令应无输出。发现匹配项时，先停用该环境并处理来源异常的包。然后检查 Python 版本与依赖，预期显示 `Python 3.14.x` 和 `Dependencies OK`。
+
+   ```cmd
+   findstr /M /I /L /C:"repo.anaconda.com" "%BOX_RECORDER_ENV%\conda-meta\*.json"
+   conda run --prefix "%BOX_RECORDER_ENV%" python --version
+   conda run --prefix "%BOX_RECORDER_ENV%" python -c "import paramiko, PIL, openpyxl, reportlab; print('Dependencies OK')"
+   ```
+
+3. 在同一个终端启动测试台。若浏览器未自动打开，在这台电脑访问 `http://127.0.0.1:8765/`。运行期间保持终端开启，按 `Ctrl+C` 停止。如果该地址已打开测试台，直接使用现有页面即可。
+
+   ```cmd
+   conda run --no-capture-output --prefix "%BOX_RECORDER_ENV%" python -B app.py
+   ```
+
+下次手动启动时，重新打开 **Miniforge Prompt**，执行上面进入目录和设置 `BOX_RECORDER_ENV` 的命令，再执行第 3 步即可。想恢复双击启动，可在手动安装成功后再执行 `Start.cmd -Setup`，让它登记本机的 Miniforge 路径。
+
 ### 日常使用
 
 双击 **Start.cmd**。工具在本机打开 `http://127.0.0.1:8765/`，关闭运行服务的窗口可停止服务。环境保存在 `%LOCALAPPDATA%\FiveAges\BoxTestRecorderRuntime`，同一 Windows 用户的源码副本共用该环境。局域网访问机器人时需要接入机器人所在网络。
 
 测试记录保存在 `%LOCALAPPDATA%\FiveAges\BoxTestRecorder`，包括 `records.sqlite3` 和 `evidence/`。停止服务后可复制整个数据目录留作备份。
 
-同一台测试电脑使用一个工具实例记录。通过「连接设置」填写机器人 IP／主机名、SSH 端口、账号和执行记录父目录，父目录下须有日期子目录及兼容的执行记录和 `task.json`。切换连接后使用独立本地记录库。初始连接参数沿用纪灵机器人，密码需自行输入。勾选「记住密码」会使用 Windows DPAPI 绑定当前系统用户保存。其他系统可使用 SSH 密钥或每次输入。首次连接需在本机 SSH `known_hosts` 中登记并核对机器人主机密钥。
+同一台测试电脑使用一个工具实例记录。通过「连接设置」填写机器人 IP／主机名、SSH 端口、账号和执行记录父目录，父目录下须有日期子目录及兼容的执行记录和 `task.json`。切换连接后使用独立本地记录库。初始连接参数沿用纪灵机器人，密码需自行输入。勾选「记住密码」会使用 Windows DPAPI 绑定当前系统用户保存。也可使用 SSH 密钥或每次输入密码。首次连接需在本机 SSH `known_hosts` 中登记并核对机器人主机密钥。
 
 ## 现场记录
 
@@ -64,3 +116,99 @@ conda run --prefix "$env:LOCALAPPDATA\FiveAges\BoxTestRecorderRuntime\box-test-r
 云端 `python3 simulate_robot.py "$HOME/box-recorder-simulation/execution_records" --count 12` 可生成同样的纯合成目录。工具需要直连实例的 SSH 主机、端口、用户和已核对的主机密钥，且实例同时支持非交互式 SSH 命令及 SFTP。执行目录填写实例上打印出的绝对路径，可在实例终端运行 `realpath ~/box-recorder-simulation/execution_records` 查看。使用独立目录可把演练与现场记录隔离。
 
 在机器人连接窗口的「已保存的连接」可以切换历史主机、端口、账号和目录。勾选「记住密码」后，本机 Windows 用户可留空密码继续使用该配置。断开并清除当前密码会保留该连接的地址信息。
+
+## Ubuntu 单机启动
+
+在源码根目录使用 Linux Miniforge（独立安装，不复用 Windows 环境）。环境只来自 conda-forge；`grep` 应无输出且退出码为 1，发现匹配则停止使用该环境并处理相关包。
+
+```bash
+conda create -n box-test-recorder --override-channels -c conda-forge --file environment.yml
+conda activate box-test-recorder
+grep -rl 'repo\.anaconda\.com' "$CONDA_PREFIX/conda-meta/"
+python --version
+python -c 'import paramiko, PIL, openpyxl, reportlab; print("Dependencies OK")'
+```
+
+PDF 的 Ubuntu 默认字体为 Ubuntu 软件包 **fonts-wqy-zenhei** 的文泉驿正黑 TrueType 集合（GPL-2，带字体嵌入例外，及 M+ FONTS License；详见包的 `/usr/share/doc/fonts-wqy-zenhei/copyright`）。仓库不分发字体文件。可执行 `sudo apt install fonts-wqy-zenhei`，或从 Ubuntu 软件包解出 `wqy-zenhei.ttc` 供当前用户使用，放在 `~/.local/share/fonts/box-test-recorder/` 并一起保留包版权说明。有其他可合法嵌入、含中文和拉丁字形的 `.ttf`/TrueType `.ttc` 时，可设 `BOX_RECORDER_PDF_FONT=/绝对路径/字体.ttf`，集合可加 `BOX_RECORDER_PDF_FONT_INDEX=0`（按需改字面索引）。Windows 默认仍依次尝试微软雅黑、宋体、黑体。
+
+```bash
+./start.sh                     # 默认打开 http://127.0.0.1:8765/
+# 增加 --no-browser 可禁止自动打开。按 Ctrl+C 停止。
+```
+
+Ubuntu 默认数据目录是 `$XDG_DATA_HOME/box-test-recorder`（未设置时 `~/.local/share/box-test-recorder`）。如过去已用 `~/FiveAges/BoxTestRecorder`，优先继续使用旧目录。`--data-dir` 可覆盖。停服务后备份完整数据目录（SQLite、证据照片、已导入台账等），保留原备份，不要同时用多个进程打开同一台账。桌面环境可弹出目录选择窗口并用 `xdg-open` 打开下载批次；无桌面时使用网页目录选择或手动输入绝对路径。Ubuntu 不持久保存 SSH 密码，可在连接设置用 SSH 密钥（密码留空）或输入临时密码；沿用已核对的 SSH 主机密钥。
+
+本机合成验收（使用新目录、没有真实数据）：
+
+```bash
+LAB=$(mktemp -d "$HOME/box-recorder-local.XXXXXX")
+DAY=$(TZ=Asia/Shanghai date +%F)
+python -B simulate_robot.py "$LAB/execution_records" --day "$DAY" --count 12 --step-seconds 0
+./start.sh --no-browser --port 18765 --replay-root "$LAB/execution_records" --data-dir "$LAB/local-data"
+```
+
+在 `http://127.0.0.1:18765/` 选择 `$DAY`，刷新合成记录。用「下载与导出」在 `$LAB` 下选择或创建下载目录；单机不会由浏览器写原始文件。`python -B verify.py -v` 检查核心回归；只有带历史源资料的环境才会运行其中的历史记录测试。
+
+## Ubuntu 服务器局域网启动（合成回放试点）
+
+先完成上一节的 Ubuntu 环境和字体安装（服务器不需要桌面），再用 conda-forge 增装共享入口的固定版本：
+
+```bash
+conda activate box-test-recorder
+conda install --override-channels -c conda-forge 'starlette=1.9.0' 'uvicorn=0.55.0'
+grep -rl 'repo\.anaconda\.com' "$CONDA_PREFIX/conda-meta/"
+python -B verify_shared.py -v
+```
+
+以专用、非 root 的系统用户运行 **一个进程**；`--data-dir` 应位于服务器本地磁盘且权限为 `0700`。不要直接指向 Windows/Ubuntu 单机台账或网络共享。若要在共享模式验证旧库，停源服务后拷贝到独立目录并备份，首次启动时显式用 `--adopt-existing-copy`。本节使用管理员指定的合成回放，网页不显示机器人连接设置；真机模式见下一节。`--day` 可重复指定集中同步日期，省略时随服务器日期同步当天。账号、允许访问的 IP 和服务器数据目录由部署人员配置。
+
+```bash
+umask 077
+LAB=$(mktemp -d "$HOME/box-recorder-lan.XXXXXX")
+DAY=$(TZ=Asia/Shanghai date +%F)
+python -B simulate_robot.py "$LAB/execution_records" --day "$DAY" --count 12 --step-seconds 0
+./start-server.sh set-password --accounts "$LAB/accounts.json" pilot-a
+./start-server.sh set-password --accounts "$LAB/accounts.json" pilot-b
+```
+
+输入不同试点密码（至少 12 个字符）；账号文件仅保存 scrypt 哈希，必须是服务用户的私有文件，改密码后重启服务。家庭直连要准备包含匹配 IP 或主机名 SAN 的 TLS 证书和私钥，由客户端按需信任本次试点根 CA；**不要忽略证书警告**。示例（替换为实际内网 IPv4 与路径）：
+
+```bash
+HOST='<Ubuntu 私网 IPv4>'
+ORIGIN="https://$HOST:18443"
+printf '%s\n' "$HOST" '<获准测试电脑私网 IPv4>' > "$LAB/allowed-clients.txt"
+./start-server.sh serve --host "$HOST" --port 18443 --origin "$ORIGIN" \
+  --client-file "$LAB/allowed-clients.txt" --data-dir "$LAB/lan-data" \
+  --replay-root "$LAB/execution_records" --day "$DAY" --accounts "$LAB/accounts.json" \
+  --tls-cert '/证书目录/站点.crt' --tls-key '/证书目录/站点.key'
+```
+
+按上面设置的 `ORIGIN` 打开页面。默认不开放局域网：监听私网 IPv4 时必须明确配置允许的客户端。`--client-file` 改动即时生效，也可用可重复的 `--allow-client` 指定固定地址；若明确希望同网段都可打开登录页，可用 `--allow-subnet 192.168.50.0/24`（替换为实际私网段）。网段放行不免登录。不做路由器端口转发；检查防火墙及访客 Wi‑Fi 隔离。优先使用公司批准的同机 HTTPS 反代（样例 `deploy/Caddyfile.example`）；后端仅接 `127.0.0.1`，配 `--trusted-proxy 127.0.0.1`，不再传 TLS 文件。家庭实证走直连 TLS，Caddy、公司域名和公司网络均尚未验收。
+
+登录后所有测试员看到同一台账与台账附件；同条记录的过期修订会返回 `409` 并保留窗口草稿，核对后再重载。原始 ZIP 任务只允许提交账号查看、控制和下载。进入「下载与导出 → 机器人原始文件」，选择范围并点击「打包…」；按钮下方会显示任务进度和结果。打包完成后点「下载 ZIP」，由浏览器保存到客户端（直接保存或询问位置取决于浏览器设置）。刷新可找回任务，重启后先重新登录；完成包仍可取，暂停或因重启中断的任务可继续。单任务默认源文件和现场附件至多 1 GiB、合计保留 25 个任务、到期 7 天；服务器还要留有缓存/打包空间。到期清理只作用于该服务生成的原始包和其缓存，不清理台账与照片。普通报表与资料包也由浏览器保存。
+
+前台运行按 `Ctrl+C` 停；本机试点也可用 `systemd-run --user` 包装，`systemctl --user stop <unit>` 停止。正式部署需专用 service 用户、数据目录持久化与防火墙前置审核。停共享服务后备份整个 `--data-dir`，台账、照片、已导入台账和 `raw-jobs/` 一起保存；必要时可放弃临时原始缓存，恢复时不能只拷贝任务元数据。账号文件及私钥单独按部署安全要求维护，不放入源码或普通交接包；须恢复演练后再上线。内网试点请从第二台获准访问的电脑验证登录、多人编辑冲突、照片上传和原始 ZIP 下载。
+
+## Ubuntu 服务器局域网启动（机器人 SSH/SFTP 模式）
+
+此模式与上节的 `--replay-root` **互斥**。使用新的数据目录、一个操作账号和独立账号文件。Windows 和 Ubuntu 单机入口没有改变。真机部署请用公司批准的 HTTPS 证书、只读 SFTP 账号及服务器服务用户，不要沿用家庭试点账号、证书或测试数据。启动之前可在隔离目录运行 `python -B verify_shared_robot.py -v`，它只连回环模拟 SFTP，不访问机器人。
+
+```bash
+umask 077
+CONF="$HOME/box-recorder-robot"
+mkdir -p "$CONF"
+./start-server.sh set-password --accounts "$CONF/accounts.json" operator
+# 新文件可以为空；空名单时页面可启动，但不能连接任何机器人。
+touch "$CONF/robot-targets.txt" "$CONF/robot-known-hosts"
+HOST='<服务器私网 IPv4>'
+CLIENT='<获准访问 HTTPS 的客户端 IPv4>'
+./start-server.sh serve --host "$HOST" --port 18444 --origin "https://$HOST:18444" \
+  --allow-client "$CLIENT" --data-dir "$CONF/data" --accounts "$CONF/accounts.json" \
+  --robot-targets "$CONF/robot-targets.txt" --robot-known-hosts "$CONF/robot-known-hosts" \
+  --tls-cert '<批准的站点证书路径>' --tls-key '<批准的站点私钥路径>'
+```
+
+1. 服务器维护人员在 `robot-targets.txt` 每行填一个**已批准的私网 IPv4:端口**（如 `192.168.10.25:22`），并在 `robot-known-hosts` 登记经独立渠道核对过的主机公钥。默认端口用 `IP`，非默认端口用 `[IP]:端口` 的 OpenSSH 主机记录格式。更新两文件后，新连接会重新核验；若需立即撤销已建立的连接，停止或重启服务。不要自动信任首次看到的主机密钥。没有正确的密钥时保留原连接，不会切换。
+2. 建议用远端强制只读的 SFTP 账号，启动时可另加 `--robot-key-file '<服务用户可读的专用私钥>'`。私钥必须属于服务用户，权限 `0600`（或更严）。如果改用密码，在网页通过 HTTPS 手工输入，只在该进程内存保存，进程重启后需重新输入；密码不写入档案、不会回显。服务器模式仅用 SFTP，不执行远端命令。
+3. 登录后点右上角「SSH 连接设置」，填机器人私网 IP、端口、SSH 用户、执行记录父目录，先「测试连接」，再「保存并切换」。后者会再次验证。已有连接改地址会保留原台账，适用于**同一台**机器人换 IP；不同机器人选「新建连接」，后台使用独立台账目录。切换前等待正在打包或读图的任务完成。原 ZIP 链接不会转向新机器；切回原档案可在列表重新找到旧任务。历史任务仍按原保留策略清理。
+4. 正式接入前验证公司端的网络、主机密钥、公钥认证、目录读取、真实同步、报表和 ZIP、备份恢复。部署工具只开放受信任客户端到 HTTPS，不要做公网转发。

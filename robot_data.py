@@ -760,7 +760,7 @@ def archive_name(day, rows, query, namespace='', *, legacy_label=False):
     return f'execution_records_{day}_{label or "筛选"}_{suffix}'
 
 
-def download(source, store, day, target_parent, rows, all_rows, query, progress, namespace=''):
+def download(source, store, day, target_parent, rows, all_rows, query, progress, namespace='', *, include_all_field_photos=False):
     day_string(day)
     parent = Path(target_parent).expanduser()
     if not parent.is_absolute():
@@ -895,7 +895,7 @@ def download(source, store, day, target_parent, rows, all_rows, query, progress,
             status = '有未完成项' if set(states) - {'已下载', '已校验，跳过'} else '已保存'
         source_path = f'{day}/{source_name}' if source_name else ''
         record = [row['seq'], row['task_number'], row['occurred'], outcome_label(row['outcome']), row['issue'], source_name or '', source_path]
-        if not source_name or rows is not None:
+        if include_all_field_photos or not source_name or rows is not None:
             for evidence in row['evidence']:
                 if evidence['kind'] == '现场':
                     progress()
@@ -955,14 +955,23 @@ def zip_download(path, progress):
     archive = root.with_suffix('.zip')
     with tempfile.NamedTemporaryFile(dir=archive.parent, suffix='.part', delete=False) as file:
         temp = Path(file.name)
-    progress(stage='在本机打包 ZIP', total=len(members['files']))
+    progress(stage='正在打包 ZIP', total=len(members['files']), done=0)
     try:
         with zipfile.ZipFile(temp, 'w', zipfile.ZIP_DEFLATED, compresslevel=2) as z:
             for dirname in members['directories']:
+                progress()
                 if inside(root, dirname.split('/')).is_dir():
                     z.mkdir(dirname)
             for index, filename in enumerate(members['files'], 1):
-                z.write(inside(root, filename.split('/')), filename)
+                # Write in chunks so pausing during a single big file is responsive.
+                source = inside(root, filename.split('/'))
+                info = zipfile.ZipInfo.from_file(source, filename)
+                info.compress_type = z.compression
+                info.compress_level = z.compresslevel
+                with source.open('rb') as reader, z.open(info, 'w', force_zip64=info.file_size > (2 << 30)) as writer:
+                    while chunk := reader.read(1024 * 1024):
+                        progress()
+                        writer.write(chunk)
                 progress(done=index)
         temp.replace(archive)
     finally:

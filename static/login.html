@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>登录 · 机器人搬箱测试台</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/login.js" defer></script>
+</head>
+<body>
+  <header class="masthead"><div class="top frame"><div class="brand"><h1>机器人搬箱测试台</h1></div></div></header>
+  <main class="frame"><section class="panel login-panel">
+    <form id="login" class="dialog-body" method="post">
+      <h2>登录共享台账</h2><p class="muted">局域网合成回放试点 · 使用管理员分配的试点账号</p>
+      <label>账号<input name="username" autocomplete="username" maxlength="32" required autofocus></label>
+      <label>密码<input name="password" autocomplete="current-password" type="password" maxlength="128" required></label>
+      <div id="login-notice" class="notice error" role="alert" hidden></div>
+      <div class="actions"><button class="primary" type="submit">登录</button></div>
+    </form>
+  </section></main>
+</body>
+</html>

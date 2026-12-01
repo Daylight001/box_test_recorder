@@ -4,3 +4,4 @@ robot_connection.json
 records.sqlite3*
 robots/
 evidence/
+!/docs/ubuntu-handoff/evidence/

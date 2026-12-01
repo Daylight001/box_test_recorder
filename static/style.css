@@ -280,3 +280,12 @@ dialog:has(.compact) { width: min(530px, calc(100% - 28px)); }
   .report-panel .materials-presets { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .materials-step { padding-inline: 12px; }
 }
+
+body[data-mode="shared"] [data-local-only] { display:none !important; }
+body:not([data-mode="shared"]) [data-shared-only] { display:none !important; }
+#raw-job-area > #jobbar:not([hidden]) { margin: 0; padding: 12px 18px; border-top: 1px solid var(--line); }
+#raw-job-notice { align-self: center; }
+#raw-job-notice.error { color: #793c26; }
+.login-panel { max-width:29rem; margin:clamp(1rem,7vh,4rem) auto; }
+.job a.job-download { display:inline-block; padding:.5rem .75rem; border:1px solid currentColor; border-radius:.35rem; font-weight:600; text-decoration:none; }
+.job-packed { display: inline-block; margin-inline-start: 0.65em; color: #194e88; font-size: 0.9em; font-weight: 600; font-variant-numeric: tabular-nums; }

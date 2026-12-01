@@ -7,7 +7,7 @@ import re
 import sqlite3
 from collections import defaultdict
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 ROBOT_HOST = '192.168.111.220'
@@ -168,6 +168,19 @@ def lower_color_hint(history, row):
     return {}
 
 
+class RecordConflict(ValueError):
+    """A tester is saving a snapshot that is no longer current."""
+
+
+def check_revision(row, revision):
+    if not row or type(revision) is not int or revision != row['revision']:
+        raise RecordConflict('这条记录已被其他人修改或关联；你的输入未保存，请先复制草稿，再重新读取记录。')
+
+
+def audit(actor):
+    return {'updated_by': actor, 'updated_at': datetime.now(timezone.utc).isoformat(timespec='seconds')}
+
+
 class Store:
     def __init__(self, home: Path):
         self.home = home.resolve()
@@ -183,6 +196,15 @@ class Store:
             for flag in ('excluded', 'debug_confirmed'):
                 if flag not in columns:
                     conn.execute(f'ALTER TABLE records ADD COLUMN {flag} INTEGER NOT NULL DEFAULT 0 CHECK({flag} IN (0, 1))')
+
+            for column, definition in (
+                ('revision', 'INTEGER NOT NULL DEFAULT 0'),
+                ('created_by', "TEXT NOT NULL DEFAULT ''"),
+                ('updated_by', "TEXT NOT NULL DEFAULT ''"),
+                ('updated_at', "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if column not in columns:
+                    conn.execute(f'ALTER TABLE records ADD COLUMN {column} {definition}')
 
             columns = {column['name'] for column in conn.execute('PRAGMA table_info(evidence)')}
             if 'export_selected' not in columns:
@@ -273,7 +295,7 @@ class Store:
     def _update(conn, rid, fields):
         conn.execute(f'UPDATE records SET {",".join(k+"=?" for k in fields)} WHERE id=?', (*fields.values(), rid))
 
-    def save(self, payload, rid=None):
+    def save(self, payload, rid=None, *, actor=None):
         day = day_string(payload['day'])
         occurred = timestamp(payload['occurred'])
         if occurred[:10] != day:
@@ -329,8 +351,12 @@ class Store:
             if rid is None:
                 # The occurrence time is passed separately so offline records get the correct defaults.
                 fields.pop('occurred')
+                if actor:
+                    fields.update(audit(actor), created_by=actor, revision=1)
                 return self._insert(conn, day, occurred, **fields)
-            previous = conn.execute('SELECT outcome, quality, issue, excluded, debug_confirmed FROM records WHERE id=? AND day=?', (rid, day)).fetchone()
+            previous = conn.execute('SELECT * FROM records WHERE id=? AND day=?', (rid, day)).fetchone()
+            if actor:
+                check_revision(previous, payload.get('revision'))
             if not previous:
                 raise ValueError('本日期没有这条记录')
             if payload.get('record_usage') == 'legacy' and record_usage(previous) != 'legacy':
@@ -343,6 +369,9 @@ class Store:
                                        (int(selected),int(image_id),rid)).rowcount
                 if not changed:
                     raise ValueError('机器人照片不属于当前记录，请重新打开编辑窗口')
+            fields['revision'] = previous['revision'] + 1
+            if actor:
+                fields.update(audit(actor), created_by=previous['created_by'] or actor)
             self._update(conn, rid, fields)
             return rid
 
@@ -396,10 +425,13 @@ class Store:
             prior = {row[0] for row in conn.execute("SELECT name FROM box_colors UNION SELECT color FROM records UNION SELECT lower_color FROM records") if row[0]}
         return [*COLORS,*sorted(prior.difference(COLORS))]
 
-    def link(self, day, manual_id, auto_id):
+    def link(self, day, manual_id, auto_id, *, actor=None, revision=None, auto_revision=None):
         with self.connect(write=True) as conn:
             manual = conn.execute('SELECT * FROM records WHERE day=? AND id=?', (day, manual_id)).fetchone()
             auto = conn.execute('SELECT * FROM records WHERE day=? AND id=?', (day, auto_id)).fetchone()
+            if actor:
+                check_revision(manual, revision)
+                check_revision(auto, auto_revision)
             if not manual or manual['source'] or not auto or not auto['source']:
                 raise ValueError('请关联手工记录与一条机器人记录')
             if auto['edited'] or auto['outcome'] != '待确认':
@@ -413,6 +445,9 @@ class Store:
                 updates['task_number'] = auto['task_number']
             conn.execute('UPDATE evidence SET record_id=? WHERE record_id=?', (manual_id, auto_id))
             conn.execute('DELETE FROM records WHERE id=?', (auto_id,))
+            updates['revision'] = manual['revision'] + 1
+            if actor:
+                updates.update(audit(actor), created_by=manual['created_by'] or actor)
             self._update(conn, manual_id, updates)
 
     def image(self, evidence_id):
