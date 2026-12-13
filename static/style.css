@@ -116,6 +116,10 @@ dialog:has(.compact) { width: min(530px, calc(100% - 28px)); }
 .photos figure { margin: 0; border: 1px solid var(--line); padding: 6px; border-radius: 6px; }
 .photos img { width: 100%; aspect-ratio: 16/9; object-fit: contain; background: #ecf2f9; }
 .photos label { display: flex; align-items: center; font-weight: 400; }
+.field-photo-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; }
+.field-photo-actions button { padding: 3px 8px; font-size: .85rem; }
+.photos .photo-pending-removal { border-style: dashed; }
+.photo-pending-removal img { opacity: .45; }
 .field-block button.selected { background: #e2effd; color: #123e75; border-color: #3b77ba; }
 #quick-results { position: relative; }
 .outcome-tip {
@@ -289,3 +293,8 @@ body:not([data-mode="shared"]) [data-shared-only] { display:none !important; }
 .login-panel { max-width:29rem; margin:clamp(1rem,7vh,4rem) auto; }
 .job a.job-download { display:inline-block; padding:.5rem .75rem; border:1px solid currentColor; border-radius:.35rem; font-weight:600; text-decoration:none; }
 .job-packed { display: inline-block; margin-inline-start: 0.65em; color: #194e88; font-size: 0.9em; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+.perception-panel { padding: 12px 18px; border-top: 1px solid var(--line); }
+.perception-panel summary { cursor: pointer; font-weight: 600; }
+.perception-panel .sheet-meta { margin: 8px 0; align-items: center; }
+.perception-scroll { max-height: 22rem; overflow: auto; }

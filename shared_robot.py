@@ -15,7 +15,8 @@ import paramiko
 from app import Application
 from connections import Endpoint
 from model import Store
-from robot_data import RecordSync, SftpSource, atomic_write
+from palletflow_feed import PHASES
+from robot_data import RecordSync, SftpSource, atomic_write, snapshot_channel
 
 PROFILE_ID = r'[a-f0-9]{32}'
 MAX_ROBOTS = 16
@@ -80,7 +81,8 @@ class RobotConnections:
             raise ValueError('机器人白名单及主机密钥文件须属于服务用户或 root，并禁止其他用户写入')
 
     def endpoint(self, payload):
-        return Endpoint.parse({**payload, 'host':robot_address(payload['host'], self.loopback), 'scan_mode':'sftp'})
+        mode = 'ssh' if payload.get('data_format') == 'palletflow' else 'sftp'
+        return Endpoint.parse({**payload, 'host':robot_address(payload['host'], self.loopback), 'scan_mode':mode})
 
     def candidate(self, payload):
         endpoint = self.endpoint(payload)
@@ -92,6 +94,8 @@ class RobotConnections:
         if not key and len(self.profiles) >= MAX_ROBOTS:
             raise ValueError('机器人连接档案数量已达上限')
         previous = self.profiles.get(key)
+        if previous and previous.endpoint.data_format != endpoint.data_format:
+            raise ValueError('更换数据格式请新建连接，以保留原档案及下载任务')
         password = payload.get('password', '')
         if not isinstance(password, str) or len(password.encode()) > 512:
             raise ValueError('SSH 密码格式无效')
@@ -109,12 +113,12 @@ class RobotConnections:
 
     def public(self):
         current = self.profiles.get(self.active)
-        return {**(asdict(current.endpoint) if current else {'host':'','port':22,'user':'','root':'','scan_mode':'sftp'}),
+        return {**(asdict(current.endpoint) if current else {'host':'','port':22,'user':'','root':'','scan_mode':'sftp','data_format':'legacy'}),
                 'selected':bool(current), 'warning':'', 'can_remember':False,
                 'profiles':[{**asdict(entry.endpoint),'key':key} for key,entry in self.profiles.items()]}
 
     @contextmanager
-    def connect(self, binding):
+    def ssh(self, binding):
         endpoint = binding.endpoint
         with paramiko.SSHClient() as client:
             try:
@@ -131,25 +135,43 @@ class RobotConnections:
                 client.connect(endpoint.host, port=endpoint.port, username=endpoint.user,
                                password=binding.password or None, key_filename=str(self.key_file) if self.key_file and not binding.password else None,
                                look_for_keys=False, allow_agent=False, timeout=5, banner_timeout=5, auth_timeout=5, channel_timeout=5)
-                with client.open_sftp() as sftp:
-                    sftp.get_channel().settimeout(8)
-                    if not stat.S_ISDIR(sftp.stat(endpoint.root).st_mode or 0):
-                        raise ValueError('指定的执行记录父目录不是目录')
-                    yield SftpSource(sftp, endpoint.root)
+                yield client
             except paramiko.BadHostKeyException:
                 raise ValueError('机器人的 SSH 主机密钥不匹配，未建立连接') from None
             except paramiko.AuthenticationException:
                 raise ValueError('机器人 SSH 认证失败，请核对账号和凭据') from None
-            except (paramiko.SSHException, OSError, EOFError):
-                raise ValueError('无法通过只读 SFTP 访问机器人，请核对网络和执行记录目录') from None
 
-    def test(self, binding):
+    @contextmanager
+    def connect(self, binding):
+        try:
+            with self.ssh(binding) as client, client.open_sftp() as sftp:
+                sftp.get_channel().settimeout(8)
+                if not stat.S_ISDIR(sftp.stat(binding.endpoint.root).st_mode or 0):
+                    raise ValueError('指定的执行记录父目录不是目录')
+                yield SftpSource(sftp, binding.endpoint.root)
+        except (paramiko.SSHException, OSError, EOFError):
+            raise ValueError('无法通过只读 SFTP 访问机器人，请核对网络和记录目录') from None
+
+    @contextmanager
+    def snapshot(self, binding):
+        try:
+            with self.ssh(binding) as client, snapshot_channel(client, binding.endpoint) as feed:
+                yield feed
+        except (paramiko.SSHException, OSError, EOFError):
+            raise ValueError('无法读取 PalletFlow 作业与站点日志，请检查 SSH 查询权限、Python 3 和数据路径') from None
+
+    def test(self, binding, day):
         with self.connect(binding) as source:
-            # Listing, not only stat, confirms the operator can enumerate the chosen root.
-            try:
-                source.list(())
-            except (OSError, EOFError, paramiko.SSHException):
-                raise ValueError('机器人执行记录父目录无法列出，请核对读取权限') from None
+            entries = source.list(())
+            if binding.endpoint.data_format == 'palletflow':
+                folders = {entry.name for entry in entries if stat.S_ISDIR(entry.mode)}
+                if not PHASES.keys() <= folders:
+                    raise ValueError('PalletFlow 数据根目录应包含 perc-grasp 和 perc-place')
+                for phase in PHASES:
+                    source.list((phase,))
+        if binding.endpoint.data_format == 'palletflow':
+            with self.snapshot(binding) as feed:
+                feed.snapshot(day)
 
 
 class RobotApplication(Application):
@@ -165,10 +187,23 @@ class RobotApplication(Application):
         self.reset_reader()
 
     def reset_reader(self):
-        self.sync = RecordSync(self.store, lambda: self.source(None,None))
+        binding = self.connections.profiles.get(self.profile)
+        if binding and binding.endpoint.data_format == 'palletflow':
+            self.sync = RecordSync(self.store, lambda: self.connections.snapshot(self.binding()))
+        else:
+            self.sync = RecordSync(self.store, lambda: self.source(None, None))
 
-    def source(self, endpoint, password):
+    def binding(self):
         binding = self.connections.profiles.get(self.profile)
         if not binding:
             raise ValueError('请先在右上角设置机器人连接')
-        return self.connections.connect(binding)
+        return binding
+
+    def robot_endpoint(self):
+        return self.binding().endpoint
+
+    def source(self, endpoint, password):
+        return self.connections.connect(self.binding())
+
+    def open_snapshot(self, endpoint, password):
+        return self.connections.snapshot(self.binding())

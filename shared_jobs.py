@@ -27,9 +27,10 @@ def download_rows(rows):
 
 
 class RawQueue:
-    def __init__(self, store, source, *, max_job_mib=1024, retention_days=7, max_jobs=25, profile=None):
+    def __init__(self, store, source, *, max_job_mib=1024, retention_days=7, max_jobs=25, profile=None, download_options=None):
         self.store, self.source = store, source
         self.profile = profile
+        self.download_options = download_options
         self.root = store.home / 'raw-jobs'
         self.root.mkdir(mode=0o700, exist_ok=True)
         self.limit = max_job_mib * MIB
@@ -215,8 +216,12 @@ class RawQueue:
             reader = (nullcontext(None) if selected is not None and not any(row['source'] for row in selected)
                       else self.source() if callable(self.source) else nullcontext(self.source))
             with reader as source:
+                options = {}
+                if source is not None and self.download_options:
+                    progress(stage='读取机器人原始目录')
+                    options = self.download_options(source, params['day'], selected)
                 result = download(source, self.store, params['day'], work / 'cache', selected, rows,
-                                  params['filters'], progress, include_all_field_photos=True)
+                                  params['filters'], progress, include_all_field_photos=True, **options)
             packed = zip_download(result['path'], progress)
             target = Path(packed['path'])
             with target.open('rb') as stream:

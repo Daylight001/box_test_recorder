@@ -3,26 +3,33 @@ import asyncio
 import hashlib
 import json
 import os
+import shlex
 import socket
 import tempfile
 import time
 import unittest
 import zipfile
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath
 from threading import Event, Thread
 
 import paramiko
+from PIL import Image
 
-from server import SharedService, SourceChanged, parser, password_hash
+from palletflow_feed import merge_station, station_documents
+
+from server import RobotOperatorRequired, SharedService, SourceChanged, parser, password_hash
 from verify_shared import DAY, FOLDER
 
 SSH_SECRET = 'synthetic-sftp-password'
+PALLET_ROOT = '/data/vision_io/palletflow'
+FEED = Path(__file__).with_name('palletflow_feed.py').read_text(encoding='utf8')
 
 
 class Auth(paramiko.ServerInterface):
-    def __init__(self, client_key):
+    def __init__(self, client_key, pallet_root):
         self.client_key = client_key
+        self.pallet_root = pallet_root
 
     def check_auth_password(self, username, password):
         return paramiko.AUTH_SUCCESSFUL if (username,password) == ('reader',SSH_SECRET) else paramiko.AUTH_FAILED
@@ -34,16 +41,39 @@ class Auth(paramiko.ServerInterface):
         return paramiko.OPEN_SUCCEEDED if kind == 'session' else paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
 
 
+    def check_channel_exec_request(self, channel, command):
+        if not self.pallet_root or shlex.split(command.decode()) != ['python3','-u','-c',FEED,PALLET_ROOT]:
+            return False
+
+        def serve():
+            cache = {}
+            try:
+                with channel.makefile('rb') as lines:
+                    for line in lines:
+                        day = line.decode('ascii').strip()
+                        rows = merge_station({}, station_documents(self.pallet_root, day, cache))
+                        channel.sendall(json.dumps({'rows':rows}).encode() + b'\n')
+            except (OSError, EOFError):
+                pass
+            finally:
+                with suppress(OSError, EOFError):
+                    channel.close()
+
+        Thread(target=serve, daemon=True).start()
+        return True
+
+
 class ReadSource(paramiko.SFTPServerInterface):
-    def __init__(self, server, root):
+    def __init__(self, server, root, remote_root):
         super().__init__(server)
         self.root = root
+        self.remote_root = remote_root
 
     def local(self, path):
         remote = PurePosixPath(path)
-        if not remote.is_relative_to('/records'):
+        if not remote.is_relative_to(self.remote_root):
             raise FileNotFoundError(2,'not found')
-        resolved = (self.root / remote.relative_to('/records')).resolve()
+        resolved = (self.root / remote.relative_to(self.remote_root)).resolve()
         if not resolved.is_relative_to(self.root):
             raise PermissionError(13,'not permitted')
         return resolved
@@ -74,7 +104,7 @@ class ReadSource(paramiko.SFTPServerInterface):
 
 
 @contextmanager
-def fixture(root, key, client_key=None):
+def fixture(root, key, client_key=None, *, remote_root='/records', allow_exec=False):
     listener = socket.socket()
     stop = Event()
     transports = []
@@ -90,8 +120,8 @@ def fixture(root, key, client_key=None):
             transport = paramiko.Transport(client)
             transports.append(transport)
             transport.add_server_key(key)
-            transport.set_subsystem_handler('sftp',paramiko.SFTPServer,ReadSource,root)
-            transport.start_server(event=Event(),server=Auth(client_key))
+            transport.set_subsystem_handler('sftp',paramiko.SFTPServer,ReadSource,root,remote_root)
+            transport.start_server(event=Event(),server=Auth(client_key, root if allow_exec else None))
     thread = Thread(target=accept)
     thread.start()
     try:
@@ -201,6 +231,101 @@ class RobotModeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(service.robots.profiles[id_a].password,'')
             await wait_for(lambda: state()['sync'] and state()['sync']['ok'])
             self.assertEqual(hashlib.sha256(service.archive_file('operator',id_a,submitted['id'],archived['sha256'])[0].read_bytes()).hexdigest(),archived['sha256'])
+
+
+    async def test_palletflow_operator_sync_photos_and_zip(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / 'robot' / 'data' / 'vision_io' / 'palletflow'
+            home = base / 'shared'
+            home.mkdir(mode=0o700)
+            for phase, time_part in (('perc-grasp','10-00-00-000001'), ('perc-place','10-01-00-000001'),
+                                     ('perc-place','10-02-00-000001')):
+                name = time_part + '_1-2-3'
+                raw = source / phase / DAY / name / 'raw'
+                raw.mkdir(parents=True)
+                Image.new('RGB', (12, 12)).save(raw / f'{time_part}_color_head.jpg')
+            log_dir = source.parents[1] / 'logs' / 'station'
+            log_dir.mkdir(parents=True)
+            recording_id = DAY.replace('-','') + 'T100000000001'
+            header = {'recording_id':recording_id,'job_id':'job','task_id':'A-B-0010',
+                      'pick_slot':{'row':1,'col':2,'layer':1},'place_slot':{'row':2,'col':1,'layer':1}}
+            def event(tag, result):
+                return f'{DAY}T10:00:00 {tag} {json.dumps(result)}\n'
+            log = json.dumps(header) + '\n'
+            for phase, action, time_part in (('perc-grasp','拆垛抓取','10-00-00-000001'),
+                                             ('perc-place','码垛放箱','10-01-00-000001')):
+                log += event('现场感知', {'archive_dir':f'data/vision_io/palletflow/{phase}/{DAY}/{time_part}_1-2-3'})
+                log += event(action, {'success':True,'executed_steps':['done']})
+            (log_dir / f'grasp_{recording_id}.log').write_text(log,encoding='utf8')
+            keys = [paramiko.RSAKey.generate(2048) for _ in range(2)]
+            with fixture(source, keys[0], remote_root=PALLET_ROOT, allow_exec=True) as good, \
+                    fixture(source, keys[1], remote_root=PALLET_ROOT) as sftp_only:
+                await self.exercise_palletflow(home, (good,sftp_only), keys)
+
+    async def exercise_palletflow(self, home, ports, keys):
+        targets, known, accounts = (home/name for name in ('targets','known_hosts','accounts.json'))
+        for path in (targets, known, accounts):
+            path.touch(mode=0o600)
+        targets.write_text(''.join(f'127.0.0.1:{port}\n' for port in ports))
+        known.write_text(''.join(f'[127.0.0.1]:{port} {key.get_name()} {key.get_base64()}\n'
+                                 for port,key in zip(ports,keys)))
+        salt = bytes(16)
+        accounts.write_text(json.dumps({name:{'salt':salt.hex(),'scrypt':password_hash('fixture-password',salt).hex()}
+                                       for name in ('operator','tester')}))
+        args = parser().parse_args(['serve','--data-dir',str(home),'--robot-targets',str(targets),
+                                    '--robot-known-hosts',str(known),'--robot-operator','operator',
+                                    '--origin','https://127.0.0.1:18443','--accounts',str(accounts),
+                                    '--day',DAY,'--sync-seconds','1'])
+        service = SharedService(args)
+
+        def state(user='tester'):
+            return service.read('/api/state', {'day':DAY}, user, 'csrf')
+
+        def connect(action, port, user='operator', active='', **extra):
+            data = dict(host='127.0.0.1',port=port,user='reader',root=PALLET_ROOT,password=SSH_SECRET,
+                        day=DAY,data_format='palletflow',**extra)
+            return service.write(f'/api/server-connection/{action}',{'robot_profile':active},json.dumps(data).encode(),user)
+
+        async with service.lifespan(None):
+            self.assertTrue(state('operator')['can_manage_robot'])
+            self.assertFalse(state()['can_manage_robot'])
+            with self.assertRaises(RobotOperatorRequired):
+                connect('test', ports[0], user='tester')
+            self.assertTrue(connect('test', ports[0])['ok'])
+            profile = connect('save', ports[0])['profile']
+            await wait_for(lambda: state()['rows'])
+            row, = state()['rows']
+            self.assertEqual((row['task_number'],row['pick_status'],row['place_status'],row['outcome']),
+                             ('10','成功','成功','待确认'))
+            with self.assertRaisesRegex(ValueError, '无法读取 PalletFlow'):
+                connect('save', ports[1], active=profile)
+            self.assertEqual(state()['profile'],profile)
+
+            def post(path, **data):
+                return service.write(path,{'robot_profile':profile},json.dumps({'day':DAY,**data}).encode(),'tester')
+
+            self.assertEqual(len(post('/api/download-catalog')['perception']),3)
+            photo = post('/api/photos',id=row['id'])
+            photo_job = await wait_for(lambda: next((job for job in service.jobs('tester')
+                                                    if job['id']==photo['id'] and job['state'] in ('done','failed')),None))
+            self.assertEqual(photo_job['state'],'done',photo_job)
+            self.assertEqual(len(state()['rows'][0]['evidence']),2)
+            self.assertFalse(service.jobs('operator'))
+            for selection, count in (({'scope':'selected','sources':[row['source']]},2), ({'scope':'all'},3)):
+                job = post('/api/download', **selection)
+                task = await wait_for(lambda: next((task for task in service.jobs('tester')
+                                                   if task['id']==job['id'] and task['state'] in ('done','partial','failed')),None))
+                self.assertEqual(task['state'],'done',task)
+                digest = task['archive']['sha256']
+                with self.assertRaises(FileNotFoundError):
+                    service.archive_file('operator',profile,job['id'],digest)
+                archive, _ = service.archive_file('tester',profile,job['id'],digest)
+                with zipfile.ZipFile(archive) as package:
+                    self.assertEqual(sum(name.endswith('_color_head.jpg') for name in package.namelist()),count)
+                    self.assertIsNone(package.testzip())
+            self.assertNotIn(SSH_SECRET,(home/'server_robots.json').read_text())
+            self.assertEqual(service.app.sync.refresh(DAY,manual=True)['added'],0)
 
 
 if __name__ == '__main__':

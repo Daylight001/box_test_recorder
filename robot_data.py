@@ -24,7 +24,7 @@ from uuid import uuid4
 import paramiko
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from model import CAPTURE, ROBOT_HOST, ROBOT_ROOT, ROBOT_USER, capture_time, csv_data, day_string, now, outcome_label, source_record
+from model import ROBOT_HOST, ROBOT_ROOT, ROBOT_USER, capture_time, csv_data, day_string, now, outcome_label, source_record
 
 
 @dataclass(frozen=True)
@@ -232,17 +232,24 @@ class RobotSnapshot:
 
 
 @contextmanager
+def snapshot_channel(client, endpoint):
+    with client.get_transport().open_session(timeout=5) as channel:
+        channel.settimeout(5)
+        channel.set_combine_stderr(True)
+        program = (Path(__file__).with_name('palletflow_feed.py').read_text(encoding='utf-8')
+                   if endpoint and endpoint.data_format == 'palletflow' else REMOTE_SNAPSHOT)
+        channel.exec_command(shlex.join(['python3','-u','-c',program,endpoint.root if endpoint else ROBOT_ROOT]))
+        reader = RobotSnapshot(channel)
+        try:
+            yield reader
+        finally:
+            reader.output.close()
+
+
+@contextmanager
 def robot_snapshot(password, endpoint=None):
-    with ssh_client(password, endpoint) as client:
-        with client.get_transport().open_session(timeout=5) as channel:
-            channel.settimeout(5)
-            channel.set_combine_stderr(True)
-            channel.exec_command(shlex.join(['python3','-u','-c',REMOTE_SNAPSHOT,endpoint.root if endpoint else ROBOT_ROOT]))
-            reader = RobotSnapshot(channel)
-            try:
-                yield reader
-            finally:
-                reader.output.close()
+    with ssh_client(password, endpoint) as client, snapshot_channel(client, endpoint) as reader:
+        yield reader
 
 
 def read_limited(source, parts, limit):
@@ -760,7 +767,7 @@ def archive_name(day, rows, query, namespace='', *, legacy_label=False):
     return f'execution_records_{day}_{label or "筛选"}_{suffix}'
 
 
-def download(source, store, day, target_parent, rows, all_rows, query, progress, namespace='', *, include_all_field_photos=False):
+def download(source, store, day, target_parent, rows, all_rows, query, progress, namespace='', *, include_all_field_photos=False, evidence_paths=None, whole_paths=None):
     day_string(day)
     parent = Path(target_parent).expanduser()
     if not parent.is_absolute():
@@ -780,7 +787,18 @@ def download(source, store, day, target_parent, rows, all_rows, query, progress,
     journal_path = inside(work, ('transfers.sqlite3',))
     files, directories, problems = [], [], []
     progress(stage='计算文件数和大小', path=display_path(root), found=0)
-    if rows is None:
+    if evidence_paths is not None:
+        selected = all_rows if rows is None else rows
+        targets = (whole_paths if rows is None else
+                   sorted({path for row in selected for path in evidence_paths.get(row['source'], ())}))
+        for path in targets:
+            try:
+                if any(not stat.S_ISDIR(source.attr(path[:end]).mode) for end in range(1, len(path)+1)):
+                    raise ValueError('感知记录不是普通目录')
+                inventory(source, path, files, problems, directories, progress)
+            except (OSError, ValueError) as error:
+                problems.append((path, 0, '无法读取', str(error)))
+    elif rows is None:
         if not stat.S_ISDIR(source.attr((day,)).mode):
             raise ValueError('所选远端日期不是普通目录')
         inventory(source, (day,), files, problems, directories, progress)
@@ -878,13 +896,19 @@ def download(source, store, day, target_parent, rows, all_rows, query, progress,
     file_results = [results[index] for index in range(len(files))]
     file_results.extend(problems)
     known = defaultdict(list)
+
+    def evidence_depth(parts):
+        return 2 if parts and parts[0] == 'wrist_ibvs' else 3
+
     for parts, _, status, _ in file_results:
-        if len(parts) >= 2:
-            known[parts[1]].append(status)
+        depth = evidence_depth(parts) if evidence_paths is not None else 2
+        if len(parts) >= depth:
+            known['/'.join(parts[:depth]) if evidence_paths is not None else parts[1]].append(status)
     for parts in directories:
-        if len(parts) == 2:
-            known.setdefault(parts[1], [])
-    linked = {row['source'] for row in selected if row['source']}
+        depth = evidence_depth(parts) if evidence_paths is not None else 2
+        if len(parts) == depth:
+            known.setdefault('/'.join(parts) if evidence_paths is not None else parts[1], [])
+    linked = set()
     manifest = []
     for row in selected:
         progress()
@@ -894,6 +918,17 @@ def download(source, store, day, target_parent, rows, all_rows, query, progress,
         if states is not None:
             status = '有未完成项' if set(states) - {'已下载', '已校验，跳过'} else '已保存'
         source_path = f'{day}/{source_name}' if source_name else ''
+        if evidence_paths is None:
+            if source_name:
+                linked.add(source_name)
+        else:
+            paths = ['/'.join(path) for path in evidence_paths.get(source_name, ())]
+            linked.update(paths)
+            source_path = '；'.join(paths)
+            if source_name:
+                status = ('未关联感知目录' if not paths else '已保存' if all(
+                    path in known and not set(known[path]) - {'已下载', '已校验，跳过'} for path in paths)
+                    else '有未完成项')
         record = [row['seq'], row['task_number'], row['occurred'], outcome_label(row['outcome']), row['issue'], source_name or '', source_path]
         if include_all_field_photos or not source_name or rows is not None:
             for evidence in row['evidence']:
@@ -914,7 +949,8 @@ def download(source, store, day, target_parent, rows, all_rows, query, progress,
     if rows is None:
         for unlinked in sorted(set(known) - linked):
             status = '有未完成项' if set(known[unlinked]) - {'已下载', '已校验，跳过'} else '已保存'
-            manifest.append(['', '', '', '未关联现场记录', '', unlinked, f'{day}/{unlinked}', status, '', ''])
+            manifest.append(['', '', '', '未关联现场记录', '', unlinked,
+                             unlinked if evidence_paths is not None else f'{day}/{unlinked}', status, '', ''])
     progress(stage='保存下载清单')
     manifests = (
         ('记录清单.csv', csv_data(('测试序号', '任务序号', '时间', '现场结果', '失败原因／异常类型', '源目录',
@@ -943,6 +979,10 @@ def download(source, store, day, target_parent, rows, all_rows, query, progress,
                                                    ensure_ascii=False).encode())
     waiting = sum(row['outcome'] == '待确认' and not row.get('excluded') for row in all_rows)
     missing = sum(not row['source'] for row in selected) if rows is not None else 0
+    if evidence_paths is not None:
+        unassociated = sum(bool(row['source']) and not evidence_paths.get(row['source']) for row in selected)
+        if unassociated:
+            replacements.insert(0, f'{unassociated} 条作业未关联感知目录，已列入清单')
     return {'stage': '下载清单已保存', 'path': display_path(root), 'done': len(files), 'error_count': errors,
             'downloaded': transferred, 'reused': sum(r[2] == '已校验，跳过' for r in file_results),
             'message': ' · '.join([f'当天待确认 {waiting} 条 · 筛选结果中无源目录 {missing} 条 · 文件问题 {errors} 项',

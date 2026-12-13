@@ -1,0 +1,210 @@
+import hashlib
+import json
+from pathlib import Path, PurePosixPath
+import sqlite3
+from tempfile import TemporaryDirectory
+import unittest
+
+from PIL import Image
+
+from connections import Endpoint
+from model import Store, source_record
+from palletflow import associations, dates, day_paths, photos
+from palletflow_feed import merge_station, snapshot, station_document
+from robot_data import LocalSource, download
+
+DAY = '2026-12-05'
+GRASP = ('perc-grasp', DAY, '09-00-00-000001_3-2-1')
+PLACE = ('perc-place', DAY, '09-01-00-000001_2-1-1')
+GRASP_SEL = ('grasp-selection', DAY, '09-00-01-000002_3-2-1')
+HOLD_VER = ('hold-verification', DAY, '09-00-20-000003_3-2-1')
+PLACE_SEL = ('place-selection', DAY, '09-01-02-000004_2-1-1')
+PLACE_VER = ('place-verification', DAY, '09-01-30-000005_2-1-1')
+WRIST_CAP = ('wrist_capture', DAY, '090125_123_2-1-1')
+WRIST_IBVS = ('wrist_ibvs', '20261205-090120-654321')
+
+
+class PalletFlowTests(unittest.TestCase):
+    def test_legacy_identity_and_new_format(self):
+        from dataclasses import asdict
+        legacy = Endpoint()
+        address = {k: v for k, v in asdict(legacy).items() if k not in ('scan_mode', 'data_format')}
+        expected = hashlib.sha256(json.dumps(address, sort_keys=True).encode()).hexdigest()[:24]
+        self.assertEqual(legacy.key, expected)
+        self.assertNotEqual(Endpoint.parse({**address, 'data_format': 'palletflow'}).key, legacy.key)
+
+    def test_same_task_retries_and_separate_download_ranges(self):
+        root = PurePosixPath('/ssd/upper-manager/data/vision_io/palletflow')
+        with TemporaryDirectory() as folder, sqlite3.connect(':memory:') as db:
+            db.executescript('CREATE TABLE executions(id, job_id, status, payload);'
+                             'CREATE TABLE traces(seq INTEGER PRIMARY KEY, execution_id, payload);')
+            db.executemany('INSERT INTO executions VALUES (?, ?, ?, ?)', [
+                (identifier, 'job', status, json.dumps({'mode':'task', 'task_id':'A-B-0005',
+                    'status':status, 'started_at':f'{DAY}T01:{minute}:00+00:00'}))
+                for identifier, status, minute in [('first','completed','00'), ('retry','failed','04')]])
+            slot = {'row':1,'col':2,'layer':3}
+            trace = {'task_id':'A-B-0005', 'status':'success', 'step_name':'execute_pick',
+                     'params':{'diagnostic_context':{'pick_slot':slot,'place_slot':slot}},
+                     'result':{'archive_dir': (root / PurePosixPath(*GRASP)).as_posix(),
+                               'other': (root / '../perc-grasp' / PurePosixPath(*GRASP[1:])).as_posix()}}
+            db.execute('INSERT INTO traces(execution_id,payload) VALUES (?,?)',('first',json.dumps(trace)))
+            db.execute('INSERT INTO traces(execution_id,payload) VALUES (?,?)',('first',json.dumps({**trace,'step_name':'execute_place','result':{}})))
+            rows = snapshot(db, DAY, root)
+            first, retry = sorted(rows)
+            self.assertTrue(first.startswith('09-00-00-'))
+            self.assertEqual(associations(rows), {first:(GRASP,), retry:()})
+            self.assertEqual(rows[retry]['place']['status'], '未执行')
+            base = Path(folder)
+            for parts in (GRASP, PLACE):
+                path = base / 'source' / Path(*parts)
+                path.mkdir(parents=True)
+                (path/'run.log').write_text('fixture')
+            store = Store(base/'store')
+            self.assertEqual(store.ingest(DAY,[source_record(DAY,k,v) for k,v in rows.items()])['added'],2)
+            records = store.rows(DAY)
+            self.assertEqual([r['task_number'] for r in records], ['05','05'])
+            self.assertEqual(records[0]['pick_slot'],'1-2-3')
+            self.assertEqual(records[0]['outcome'],'待确认')
+            raw = base / 'source' / Path(*GRASP) / 'raw'
+            raw.mkdir()
+            Image.new('RGB', (16,16), '#eeee44').save(raw/'sample_color_head.jpg')
+            source = LocalSource(base/'source')
+            self.assertEqual(photos(source,store,records[0],(GRASP,)),1)
+            self.assertEqual(len(store.rows(DAY)[0]['evidence']),1)
+            for selected, expected in ((None, (GRASP,PLACE)), (records, (GRASP,))):
+                result = download(source,store,DAY,str(base/'out'),selected,records,{},lambda **_:None,
+                                  evidence_paths=associations(rows),whole_paths=day_paths(source,DAY))
+                target = Path(result['path'])
+                self.assertEqual({x.relative_to(target).parts[:-1] for x in target.rglob('run.log')}, set(expected))
+                manifest = (target/'记录清单.csv').read_text(encoding='utf-8-sig')
+                self.assertIn('未关联感知目录',manifest)
+                self.assertEqual('未关联现场记录' in manifest, selected is None)
+
+    def test_station_log_preserves_record_on_database_overlap(self):
+        root = PurePosixPath('/ssd/upper-manager/data/vision_io/palletflow')
+        recording_id = '20261205T090000000001'
+        slot = {'row':1, 'col':2, 'layer':3}
+        header = {'recording_id':recording_id, 'job_id':'job', 'task_id':'A-B-0005',
+                  'pick_slot':slot, 'place_slot':slot}
+        debug_path = '/tmp/upper-manager-palletflow-demo/plugin_perception/debug/' + '/'.join(PLACE)
+        def line(tag, value):
+            return f'{DAY}T09:00:00 {tag} {json.dumps(value)}\n'
+        raw = json.dumps(header) + '\n' + line('现场感知', {'success':True, 'debug_dir':debug_path})
+        raw += line('码垛放箱', {'success':True, 'stage':'after_shift'})
+        station = station_document(raw + line('码垛放箱', {'success':True, 'executed_steps':['release']}).rstrip(),
+                                   recording_id, root)
+        self.assertEqual(station['place']['status'], '部分执行')
+        self.assertEqual(station['pick']['status'], '未记录')
+        self.assertEqual(station['paths'], [PLACE])
+        raw += line('码垛放箱', {'success':True, 'executed_steps':['release']})
+        station = station_document(raw, recording_id, root)
+        self.assertEqual(station['place']['status'], '成功')
+        with TemporaryDirectory() as folder, sqlite3.connect(':memory:') as db:
+            store = Store(Path(folder))
+            db.executescript('CREATE TABLE executions(id, job_id, status, payload);'
+                             'CREATE TABLE traces(seq INTEGER PRIMARY KEY, execution_id, payload);')
+            db.execute('INSERT INTO executions VALUES (?,?,?,?)', ('exec','job','completed',json.dumps({
+                'mode':'task','task_id':header['task_id'],'started_at':f'{DAY}T01:00:00+00:00','status':'completed'})))
+            trace = {'task_id':header['task_id'],'step_name':'execute_place','status':'success',
+                     'params':{'diagnostic_context':header}}
+            db.execute('INSERT INTO traces(execution_id,payload) VALUES (?,?)', ('exec',json.dumps(trace)))
+
+            def ingest(documents):
+                return store.ingest(DAY, [source_record(DAY,k,v) for k,v in documents.items()])
+
+            logs = {recording_id: station}
+            self.assertEqual(ingest(merge_station({},logs))['added'],1)
+            row, = store.rows(DAY)
+            store.save({**row, 'notes':'现场记录保留'}, row['id'])
+            combined = merge_station(snapshot(db,DAY,root),logs)
+            self.assertEqual(len(combined),1)
+            self.assertEqual(ingest(combined)['added'],0)
+            self.assertEqual(ingest(snapshot(db,DAY,root))['added'],0)
+            updated, = store.rows(DAY)
+            self.assertEqual((updated['id'],updated['notes'],updated['outcome']), (row['id'],'现场记录保留','待确认'))
+            self.assertEqual(associations(combined,store.source_aliases(DAY))[updated['source']],(PLACE,))
+
+    def test_station_method_uses_completed_motion_steps(self):
+        root = PurePosixPath('/ssd/upper-manager/data/vision_io/palletflow')
+        recording_id = '20261205T090000000001'
+        header = json.dumps({'recording_id':recording_id,'job_id':'job','task_id':'A-B-0001'}) + '\n'
+        def line(tag, **event):
+            return f'{DAY}T09:00:00 {tag} {json.dumps(dict(success=True, **event))}\n'
+        pick = line('拆垛抓取', stage='after_pull', executed_steps=['box_lift'])
+        shifted = line('码垛放箱', stage='after_shift')
+        pushed = line('码垛放箱', executed_steps=['release','blocked_retreat_path','push'])
+        station = station_document(header + pick + shifted, recording_id, root)
+        self.assertEqual(station['pick']['method'], '侧拉式抓')
+        self.assertEqual(station['place']['method'], '')
+        station = station_document(header + pick + shifted + pushed, recording_id, root)
+        self.assertEqual(station['place']['method'], '侧推式放')
+        direct = line('拆垛抓取', executed_steps=['pre_close_lift','gripper_close'])
+        station = station_document(header + pick + direct, recording_id, root)
+        self.assertEqual(station['pick']['method'], '')
+
+    def test_all_vision_io_archive_dirs_and_station_tags(self):
+        root = PurePosixPath('/ssd/upper-manager/data/vision_io/palletflow')
+        recording_id = '20261205T090000000001'
+        slot = {'row': 1, 'col': 2, 'layer': 3}
+        header = {'recording_id': recording_id, 'job_id': 'job', 'task_id': 'A-B-0005',
+                  'pick_slot': slot, 'place_slot': slot}
+        def line(tag, value):
+            return f'{DAY}T09:00:00 {tag} {json.dumps(value, ensure_ascii=False)}\n'
+        raw = json.dumps(header) + '\n'
+        raw += line('现场感知', {
+            'success': True,
+            'debug_dir': '/tmp/upper-manager-palletflow-demo/plugin_perception/debug/' + '/'.join(GRASP),
+            'archive_dir': 'data/vision_io/palletflow/' + '/'.join(GRASP_SEL),
+        })
+        raw += line('拆垛抓取', {'success': True, 'executed_steps': ['box_lift']})
+        raw += line('持箱复核', {'success': True, 'archive_dir': 'data/vision_io/palletflow/' + '/'.join(HOLD_VER)})
+        raw += line('现场感知', {
+            'success': True,
+            'debug_dir': '/tmp/upper-manager-palletflow-demo/plugin_perception/debug/' + '/'.join(PLACE),
+            'archive_dir': 'data/vision_io/palletflow/' + '/'.join(PLACE_SEL),
+        })
+        raw += line('码垛放箱', {'success': True, 'executed_steps': ['release']})
+        raw += line('放箱复核', {'success': True, 'archive_dir': 'data/vision_io/palletflow/' + '/'.join(PLACE_VER)})
+        station = station_document(raw, recording_id, root)
+        expected_linked = sorted([GRASP, GRASP_SEL, HOLD_VER, PLACE, PLACE_SEL, PLACE_VER])
+        self.assertEqual(station['paths'], expected_linked)
+
+        with TemporaryDirectory() as folder:
+            base = Path(folder)
+            all_dirs = [GRASP, GRASP_SEL, HOLD_VER, PLACE, PLACE_SEL, PLACE_VER, WRIST_CAP, WRIST_IBVS]
+            for parts in all_dirs:
+                path = base / 'source' / Path(*parts)
+                path.mkdir(parents=True)
+                (path / 'run.json').write_text('{"ok":true}')
+            # Unrelated other day wrist_ibvs should not appear for DAY
+            other_ibvs = base / 'source' / 'wrist_ibvs' / '20261206-100000-000001'
+            other_ibvs.mkdir(parents=True)
+            (other_ibvs / 'run.log').write_text('other')
+            source = LocalSource(base / 'source')
+            self.assertEqual(dates(source), ['2026-12-06', DAY])
+            self.assertEqual(day_paths(source, DAY), sorted(all_dirs))
+
+            store = Store(base / 'store')
+            docs = merge_station({}, {recording_id: station})
+            self.assertEqual(store.ingest(DAY, [source_record(DAY, k, v) for k, v in docs.items()])['added'], 1)
+            records = store.rows(DAY)
+            # photos() should safely ignore non-perc-* archive dirs without raising
+            self.assertEqual(photos(source, store, records[0], tuple(expected_linked)), 0)
+
+            # Single-record download gets all 6 linked archive dirs
+            r_sel = download(source, store, DAY, str(base / 'out_sel'), records, records, {}, lambda **_: None,
+                             evidence_paths=associations(docs), whole_paths=day_paths(source, DAY))
+            t_sel = Path(r_sel['path'])
+            self.assertEqual({x.relative_to(t_sel).parts[:-1] for x in t_sel.rglob('run.json')}, set(expected_linked))
+
+            # Whole-day download gets all 8 dirs (including 2-level wrist_ibvs and 3-level wrist_capture)
+            r_all = download(source, store, DAY, str(base / 'out_all'), None, records, {}, lambda **_: None,
+                             evidence_paths=associations(docs), whole_paths=day_paths(source, DAY))
+            t_all = Path(r_all['path'])
+            self.assertEqual({x.relative_to(t_all).parts[:-1] for x in t_all.rglob('run.json')}, set(all_dirs))
+            manifest = (t_all / '记录清单.csv').read_text(encoding='utf-8-sig')
+            self.assertIn('/'.join(WRIST_IBVS), manifest)
+            self.assertIn('/'.join(WRIST_CAP), manifest)
+            self.assertIn('/'.join(GRASP_SEL), manifest)
+            self.assertIn('/'.join(HOLD_VER), manifest)
+            self.assertIn('/'.join(PLACE_VER), manifest)

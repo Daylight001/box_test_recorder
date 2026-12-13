@@ -10,6 +10,7 @@ const editDialog = $('edit-dialog');
 const photoTypes = {'image/png':'png','image/jpeg':'jpg','image/webp':'webp'};
 const pendingPhotos = [];
 let lowerHint = {}, lowerRequest = 0;
+let methodHints = {}, methodRequest = 0;
 let nextPastedPhoto = 1;
 let savingRecord = false;
 let editorRobotProfile;
@@ -21,7 +22,9 @@ const handledPhotos = new Set();
 const dismissedJobs = new Set(JSON.parse(sessionStorage.getItem('box-dismissed-jobs') || '[]'));
 let jobRequestPending = false;
 let syncRequest, syncDay, lastSync, syncRevision;
+let perceptionKey;
 const photoFlags = new Map();
+const removedFieldPhotos = new Set();
 
 const html = value => String(value ?? '').replace(/[&<>"']/g,ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 const outcomeLabel = value => ({'放置成功':'放置到位','放置失败':'放置未到位','放置错误':'放置未到位',
@@ -104,12 +107,12 @@ function render() {
   if (shared) {
     $('account-controls').hidden = false;
     $('active-account').textContent = state.user;
-    const status = state.sync?.ok ? `集中同步 · ${state.sync.count} 项` : state.sync ? '服务器同步失败' : '等待服务器同步此日期';
+    const status = state.sync?.ok ? `集中同步 · ${state.sync.count} 项` : state.sync ? `服务器同步失败${state.sync.message ? ` · ${state.sync.message}` : ''}` : '等待服务器同步此日期';
     $('sync-status').textContent = status + (state.sync?.last_success ? ` · 最近成功 ${state.sync.last_success.replace('T',' ')}` : '');
     $('sync-status').classList.toggle('failed', !!state.sync && !state.sync.ok);
     $('delivery-robot').textContent = state.robot;
   }
-  $('connection').hidden = shared && !state.server_robot;
+  $('connection').hidden = shared && !state.can_manage_robot;
   $('connection').classList.toggle('ready',state.replay || (state.server_robot ? !!state.sync?.ok : lastScanOk));
   $('connection-text').textContent = state.server_robot ? 'SSH 连接设置' : state.replay ? '历史回放' : lastScanOk ? '最近读取成功' : state.ssh_configured ? '已设 SSH 凭据' : '连接设置';
   $('connection').disabled = state.replay;
@@ -142,6 +145,18 @@ function render() {
   selectOptions($('phase_id'),state.phases.map(x=>[x.id,x.name]),'全部');
   if (!$('destination').value) $('destination').value = state.directory;
   $('empty-records').hidden = Boolean(state.rows.length);
+  const palletflow = state.connection.data_format === 'palletflow';
+  $('empty-records').textContent = palletflow && !state.all_totals['总记录']
+    ? '当天没有已同步的作业执行记录。可展开下方查看当天感知目录。'
+    : '当前范围没有记录。读取机器人记录，或手工新增一次测试。';
+  $('perception-panel').hidden = !palletflow;
+  const key = palletflow ? `${state.profile}/${state.day}` : null;
+  if (key !== perceptionKey) {
+    perceptionKey = key;
+    $('perception-status').textContent = '';
+    $('perception-rows').replaceChildren();
+    if (key && $('perception-panel').open) void loadPerception();
+  }
   $('records').innerHTML = [...state.rows].reverse().map(r=>{
     const style = r.outcome==='放置成功' ? 'pass' : r.outcome==='放置失败' ? 'fail' : r.outcome==='执行异常' ? 'warn' : '';
     const title = [r.issue,r.direction,r.description,r.source_warning].filter(Boolean).join(' · ');
@@ -219,7 +234,9 @@ function fillEditor(payload={}) {
   fields('occurred').value = time.slice(0,19);
   fields('occurred').readOnly = Boolean(row?.source);
   $('time-source').textContent = row?.source ? '来自机器人执行目录' : '';
-  $('record-details').open = !row?.source;
+  const missingRobotSlots = Boolean(row?.source) && (!row.pick_slot || !row.place_slot);
+  $('record-details').open = !row?.source || missingRobotSlots;
+  $('missing-robot-slots').hidden = !missingRobotSlots;
   fields('task_number').value = row?.task_number || '';
   const legacyUsage = (row?.record_usage || (row?.excluded ? 'legacy' : 'formal'))==='legacy';
   $('debug-control').hidden = legacyUsage;
@@ -252,9 +269,14 @@ function fillEditor(payload={}) {
   $('pick-methods').innerHTML = options([...new Set([...opt.picks,...state.methods.pick_method])]);
   $('place-methods').innerHTML = options([...new Set([...opt.places,...state.methods.place_method])]);
   for (const key of ['pick_slot','place_slot','description','notes']) fields(key).value = row?.[key] || '';
+  methodRequest++;
+  methodHints = {};
   for (const [key, defaults] of [['pick_method',opt.picks],['place_method',opt.places]]) {
-    selectOptions(fields(key),[...new Set([...defaults,...state.methods[key],phase[key],row?.[key]].filter(Boolean))],null,row?.[key] || phase[key]);
+    const saved = row?.edited ? row[key] : '';
+    const choices = [...new Set([...defaults,...state.methods[key],phase[key],row?.[key]].filter(Boolean))];
+    selectOptions(fields(key),[['__auto__','自动推荐'], ...choices], '未填写', saved || (row?.edited ? '' : '__auto__'));
   }
+  renderMethodHints();
   $('edit-title').textContent = row ? `编辑第 ${row.seq} 条记录` : '手工新增测试';
   showMachine(row);
   $('photos').hidden = !row?.source;
@@ -306,6 +328,40 @@ async function refreshLowerHint() {
   }
 }
 
+function renderMethodHints() {
+  const phase = state.phases.find(item=>String(item.id)===fields('phase_id').value);
+  for (const side of ['pick','place']) {
+    const key = `${side}_method`;
+    const select = fields(key);
+    const automatic = select.querySelector('[value="__auto__"]');
+    const hint = methodHints[side] || {};
+    automatic.textContent = hint.method ? `自动推荐（${hint.method}）` : hint.reason ? '暂无推荐' : '自动推荐';
+    const source = hint.source==='log' ? '来自机器人日志' : `按格位推断 · ${hint.reason}`;
+    const fallback = phase?.[key] ? `阶段默认供参考为「${phase[key]}」。` : '';
+    $(`${side}-method-note`).textContent = hint.method
+      ? `${select.value==='__auto__' ? '' : `建议「${hint.method}」 · `}${source}`
+      : hint.reason ? `${hint.reason}，可手动选择。${fallback}` : '正在读取推荐…';
+  }
+}
+
+async function refreshMethodHints() {
+  const ticket = ++methodRequest;
+  methodHints = {};
+  renderMethodHints();
+  const values = {day:day(), profile:state.profile, id:current};
+  for (const key of ['pick_slot','place_slot','occurred','phase_id']) values[key] = fields(key).value.trim();
+  try {
+    const hints = values.occurred && values.phase_id ? await api('/api/method-hints',values) : {};
+    if (ticket!==methodRequest || !editDialog.open || state.profile!==values.profile) return;
+    const unavailable = {reason: '请先核对记录时间和测试阶段'};
+    methodHints = {pick: hints.pick || unavailable, place: hints.place || unavailable};
+  } catch (error) {
+    if (ticket!==methodRequest || !editDialog.open || state.profile!==values.profile) return;
+    methodHints = {pick:{reason:'读取建议失败'},place:{reason:'读取建议失败'}};
+  }
+  renderMethodHints();
+}
+
 function updateCustomColor() {
   const enabled = fields('color').value === '__custom__';
   $('custom-color').hidden = !enabled;
@@ -338,7 +394,16 @@ function renderQuick() {
 
 function renderPhotos(payload) {
   const robot = state.server_robot ? `?${new URLSearchParams({robot_profile:state.profile})}` : '';
-  $('record-images').innerHTML = (payload.record?.evidence||[]).map(e=>`<figure><a href="/image/${e.id}${robot}" target="_blank" rel="noopener"><img src="/image/${e.id}${robot}" alt="${html(e.label)}"></a><figcaption>${html(e.label)}</figcaption>${e.kind==='pick' || e.kind==='place' ? `<label><input type="checkbox" data-image="${e.id}" ${(photoFlags.get(e.id) ?? e.export_selected) ? 'checked' : ''}> 随报告导出</label>` : '<small>现场照片默认附带</small>'}</figure>`).join('');
+  $('record-images').innerHTML = (payload.record?.evidence || []).map(photo => {
+    const url = `/image/${photo.id}${robot}`;
+    const pending = removedFieldPhotos.has(photo.id);
+    const controls = photo.kind === '现场'
+      ? `<div class="field-photo-actions"><small data-photo-status role="status">${pending ? '待移除（保存后生效）' : '现场照片默认附带'}</small>
+          <button type="button" data-remove-field-photo="${photo.id}" ${savingRecord ? 'disabled' : ''}>${pending ? '撤销移除' : '移除'}</button></div>`
+      : `<label><input type="checkbox" data-image="${photo.id}" ${(photoFlags.get(photo.id) ?? photo.export_selected) ? 'checked' : ''}> 随报告导出</label>`;
+    return `<figure class="${pending ? 'photo-pending-removal' : ''}"><a href="${url}" target="_blank" rel="noopener"><img src="${url}" alt="${html(photo.label)}"></a>
+      <figcaption>${html(photo.label)}</figcaption>${controls}</figure>`;
+  }).join('');
   const hint = payload.color_hint;
   $('color-hint').textContent = hint?.color ? `疑似${hint.color} · ${hint.message}` : hint?.message || '';
 }
@@ -351,9 +416,11 @@ async function openRecord(id) {
   current = id;
   editorRobotProfile = profile;
   photoFlags.clear();
+  removedFieldPhotos.clear();
   fillEditor(payload);
   notice('',false,'editor-notice');
   if (!editDialog.open) editDialog.showModal();
+  void refreshMethodHints();
 }
 
 function bytes(count) { return count>=1048576 ? `${(count/1048576).toFixed(1)} MB` : `${(count/1024).toFixed(1)} KB`; }
@@ -516,7 +583,7 @@ async function scanDay(manual=false) {
           if (row) showMachine(row);
         }
       }
-      const recent = result.latest ? ` · 最新执行 ${result.latest.slice(11,19)}` : ' · 当天无机器人记录';
+      const recent = result.latest ? ` · 最新执行 ${result.latest.slice(11,19)}` : state.connection.data_format === 'palletflow' ? ' · 当天未找到作业执行记录' : ' · 当天无机器人记录';
       syncStatus(`最近同步 ${lastSync.slice(11,19)}${recent}`);
     } catch (error) {
       if (day()!==selectedDay || syncRequest!==promise) return;
@@ -560,6 +627,65 @@ function openDelivery() {
   void refreshDeliverySources().then(updateReport).catch(error=>notice(error.message,true,'delivery-import-note'));
   if (state.server_robot && state.connection.selected && $('raw-download').open && !catalog) void loadCatalog();
 }
+
+const PERCEPTION_STAGES = {
+  'perc-grasp': '抓取感知',
+  'grasp-selection': '抓取选框',
+  'hold-verification': '持箱复核',
+  'perc-place': '放置感知',
+  'place-selection': '放置选框',
+  'place-verification': '放箱复核',
+  'wrist_ibvs': '手腕微调',
+  'wrist_capture': '手腕快拍',
+};
+
+function perceptionTime(folder) {
+  let m = /^(\d{2})-(\d{2})-(\d{2})-/.exec(folder);
+  if (m) return `${m[1]}:${m[2]}:${m[3]}`;
+  m = /^(\d{2})(\d{2})(\d{2})_/.exec(folder);
+  if (m) return `${m[1]}:${m[2]}:${m[3]}`;
+  m = /^\d{8}-(\d{2})(\d{2})(\d{2})-/.exec(folder);
+  if (m) return `${m[1]}:${m[2]}:${m[3]}`;
+  return folder.slice(0, 8);
+}
+
+async function loadPerception() {
+  const key = perceptionKey;
+  if (!key || !$('perception-panel').open) return;
+  const status = $('perception-status');
+  status.textContent = '正在读取当天的全部视觉感知与复核归档目录…';
+  try {
+    const result = await api('/api/download-catalog',{day:state.day,profile:state.profile});
+    if (key !== perceptionKey) return;
+    const attempts = result.perception || [];
+    const counts = new Map();
+    for (const row of attempts) counts.set(row.stage, (counts.get(row.stage) || 0) + 1);
+    const parts = Object.entries(PERCEPTION_STAGES)
+      .filter(([stage]) => counts.get(stage))
+      .map(([stage, label]) => `${label} ${counts.get(stage)}`);
+    for (const [stage, count] of counts.entries()) {
+      if (!PERCEPTION_STAGES[stage]) parts.push(`${stage} ${count}`);
+    }
+    status.textContent = parts.length
+      ? `${parts.join(' · ')}（共 ${attempts.length} 个目录）。每个目录记录一次感知/复核归档，独立于作业统计。`
+      : '当天暂无视觉感知与复核归档目录。';
+    $('perception-rows').innerHTML = [...attempts]
+      .sort((a,b)=>perceptionTime(b.folder).localeCompare(perceptionTime(a.folder)) || b.path.localeCompare(a.path))
+      .map(row=>`<tr><td>${html(perceptionTime(row.folder))}</td><td>${html(PERCEPTION_STAGES[row.stage] || row.stage)}</td><td>${html(row.path)}</td></tr>`).join('');
+  } catch (error) {
+    if (key===perceptionKey) status.textContent = error.message;
+  }
+}
+
+$('perception-panel').ontoggle = loadPerception;
+$('perception-download').onclick = () => {
+  $('remote-day').value = day();
+  clearCatalog();
+  showView('exports');
+  if ($('raw-download').open) void loadCatalog();
+  else $('raw-download').open = true;
+  $('raw-download').scrollIntoView({block:'nearest'});
+};
 
 async function loadCatalog() {
   const selectedDay = $('remote-day').value;
@@ -622,11 +748,12 @@ function unlinkedDownloadCount() {
 function renderCatalog() {
   const rows = visibleCatalog();
   const selectable = rawScope()==='selected';
-  $('catalog-note').textContent = catalog ? `机器人有 ${catalog.dates.length} 个日期目录 · 本日 ${catalog.records.length} 条执行目录` : '选择日期后读取机器人目录。';
+  $('catalog-note').textContent = catalog ? `机器人有 ${catalog.dates.length} 个日期目录 · 本日 ${catalog.records.length} 条${catalog.palletflow ? '已同步作业' : '执行目录'}` : '选择日期后读取机器人目录。';
   const outcome = downloadOutcomes[rawScope()];
   const unlinked = unlinkedDownloadCount();
   const missing = unlinked ? ` 另有 ${unlinked} 条仅有本地记录，随清单保存。` : '';
-  $('scope-note').textContent = invalidTime() ? '起始时间不能晚于结束时间。' : selectable ? '勾选要下载的记录。时间留空可查看全天。' : outcome ? `按现场结果「${outcome}」筛选。${missing}` : timeFilter().some(Boolean) ? '下载时间范围内的完整执行目录，含结束时间所在分钟。' : '时间留空时，下载日期目录内的全部原始文件。';
+  $('scope-note').textContent = invalidTime() ? '起始时间不能晚于结束时间。' : selectable ? '勾选要下载的记录。时间留空可查看全天。' : outcome ? `按现场结果「${outcome}」筛选。${missing}` : catalog?.palletflow ? (timeFilter().some(Boolean) ? '按作业开始时间筛选，下载已关联的感知、选框与复核归档。' : '全天下载包含全部视觉感知、选框、复核与手腕微调归档目录，包括未关联数据。') : timeFilter().some(Boolean) ? '下载时间范围内的完整执行目录，含结束时间所在分钟。' : '时间留空时，下载日期目录内的全部原始文件。';
+  if (catalog?.palletflow && (selectable || outcome)) $('scope-note').textContent += ' 未关联感知目录的作业随清单保存。';
   $('catalog-empty').hidden = Boolean(rows.length);
   $('catalog-empty').textContent = catalog ? '当前范围没有匹配的执行目录。' : '加载后在这里预览当天的执行目录。';
   $('catalog-rows').innerHTML = rows.map(row=>`<tr><td><input type="checkbox" value="${html(row.source)}" aria-label="勾选 ${html(row.occurred.slice(11,19))} ${html(row.pick_slot)} 到 ${html(row.place_slot)}" ${selectable?'':'disabled'} ${selectable && chosenSources.has(row.source)?'checked':''}></td><td class="time">${html(row.occurred.slice(11,19))}</td><td title="${html(row.source)}">${row.task_number?`<strong>${html(row.task_number)}</strong>　`:''}${html(row.pick_slot)} → ${html(row.place_slot)}</td><td><span class="tag ${row.outcome==='放置失败'?'fail':row.outcome==='执行异常'?'warn':row.outcome==='放置成功'?'pass':''}">${html(outcomeLabel(row.outcome))}</span></td></tr>`).join('');
@@ -821,12 +948,17 @@ async function finishDelivery() {
 function openPeriod() {
   const form = $('period-form');
   form.reset();
+  const lastPhase = state.phases.at(-1);
+  form.elements.tray_rows.value = lastPhase.tray_rows ?? 3;
+  form.elements.tray_cols.value = lastPhase.tray_cols ?? 3;
+  form.elements.initial_pick.dataset.suggested = form.elements.initial_pick.value;
+  renderInitialSlots();
   $('period-title').textContent = '新建测试阶段';
   $('pick-methods').innerHTML = options([...new Set([...state.options.picks,...state.methods.pick_method])]);
   $('place-methods').innerHTML = options([...new Set([...state.options.places,...state.methods.place_method])]);
   form.elements.started.value = day()===state.now.slice(0,10) ? localTimestamp() : `${day()}T12:00:00`;
-  form.elements.pick_method.value = state.phases.at(-1).pick_method;
-  form.elements.place_method.value = state.phases.at(-1).place_method;
+  form.elements.pick_method.value = lastPhase.pick_method;
+  form.elements.place_method.value = lastPhase.place_method;
   notice('',false,'period-notice');
   $('period-dialog').showModal();
 }
@@ -842,11 +974,20 @@ $('day').onchange = guard(async()=>{ $('phase_id').value=''; lastSync=null; sync
 function fillConnection(profile) {
   const form = $('config-form');
   for (const key of ['host','port','user','root']) form.elements[key].value = profile[key];
+  form.elements.data_format.value = profile.data_format || 'legacy';
   form.elements.scan_mode.value = profile.scan_mode || 'ssh';
+  updateScanModes(form);
   form.elements.password.value = '';
   form.elements.remember.checked = profile.remembered;
   form.elements.password.placeholder = state.server_robot ? '留空使用服务器专用密钥或本次运行已验证的密码' : profile.remembered ? '留空沿用已保存密码' : '留空使用 SSH 密钥';
 }
+
+function updateScanModes(form) {
+  const palletflow = form.elements.data_format.value === 'palletflow';
+  form.elements.scan_mode.options[1].disabled = palletflow;
+  if (palletflow) form.elements.scan_mode.value = 'ssh';
+}
+$('config-form').elements.data_format.onchange = event => updateScanModes(event.target.form);
 
 const emptyConnection = {host:'',port:22,user:'',root:'',remembered:false};
 const connectionLabel = profile => `${profile.user}@${profile.host}:${profile.port} · ${profile.root}`;
@@ -881,15 +1022,19 @@ $('connection-history').onchange = ()=>{
 async function serverConnection(action) {
   const form = $('config-form');
   if (!form.reportValidity()) return;
-  const {host,port,user,root,password} = Object.fromEntries(new FormData(form));
+  const {host,port,user,root,password,data_format} = Object.fromEntries(new FormData(form));
   const existing = selectedConnection();
+  if (existing && data_format !== (existing.data_format || 'legacy')) {
+    notice('更换数据格式请先选择「新建连接」。',true,'connection-notice');
+    return;
+  }
   if (action==='save' && existing && (host.trim()!==existing.host || Number(port)!==existing.port || root.trim()!==existing.root) &&
       !window.confirm('更新已有连接会沿用同一份机器人台账。请确认这是同一台机器人；如果是另一台，请回去选择「新建连接」。')) return;
   const buttons = [$('test-server-connection'), form.querySelector('[type=submit]'), $('connection-history')];
   buttons.forEach(button=>{button.disabled=true;});
-  notice('正在通过 Ubuntu 服务器检查 SFTP 连接…',false,'connection-notice');
+  notice(data_format==='palletflow' ? '正在检查作业、站点日志和感知目录…' : '正在检查 SFTP 执行目录…',false,'connection-notice');
   try {
-    const outcome = await api(`/api/server-connection/${action}`,{host,port,user,root,password,target_profile:$('connection-history').value,day:day()});
+    const outcome = await api(`/api/server-connection/${action}`,{host,port,user,root,password,data_format,target_profile:$('connection-history').value,day:day()});
     if (action === 'test') {
       notice('测试成功，尚未切换。点击「保存并切换」正式启用。',false,'connection-notice');
       return;
@@ -980,9 +1125,9 @@ $('report-export').onclick = guard(exportFile,'delivery-import-note');
 $('import-delivery').onclick = () => $('delivery-file').click();
 $('delivery-file').onchange = guard(inspectDelivery,'delivery-import-note');
 $('delivery-review').onclose = guard(finishDelivery,'delivery-import-note');
-$('raw-download').ontoggle = () => { placeJobbar(); if ($('raw-download').open && !catalog && (state?.replay || state?.ssh_configured)) void loadCatalog(); };
+$('raw-download').ontoggle = () => { placeJobbar(); if ($('raw-download').open && !catalog && (state?.replay || state?.ssh_configured || (state?.server_robot && state.connection.selected))) void loadCatalog(); };
 $('phase-help').onclick = ()=>{
-  $('phase-help-list').innerHTML = state.phases.map(phase=>`<div><time>${html(phase.started.slice(11,19))}</time><div><strong>${html(phase.name)}</strong><small>${html(phase.pick_method)} / ${html(phase.place_method)}</small>${phase.conditions?`<small>${html(phase.conditions)}</small>`:''}</div></div>`).join('');
+  $('phase-help-list').innerHTML = state.phases.map(phase=>`<div><time>${html(phase.started.slice(11,19))}</time><div><strong>${html(phase.name)}</strong><small>${html(phase.pick_method)} / ${html(phase.place_method)} · ${html(phase.tray_rows ?? 3)} 行 × ${html(phase.tray_cols ?? 3)} 列</small>${phase.conditions?`<small>${html(phase.conditions)}</small>`:''}</div></div>`).join('');
   $('phase-help-dialog').showModal();
 };
 $('jobbar').onclick = guard(async event=>{
@@ -1068,17 +1213,31 @@ $('disconnect').onclick = guard(async()=>{
   $('config-form').reset(); $('config-dialog').close(); lastScanOk=false; lastSync=null; syncRevision=null;
   await load(); syncStatus('等待连接机器人');
 },'connection-notice');
+function renderInitialSlots() {
+  const form = $('period-form');
+  const enabled = form.elements.infer_methods.checked;
+  $('initial-slots').hidden = !enabled;
+  for (const key of ['initial_pick','initial_place']) form.elements[key].disabled = !enabled;
+  const initialPick = form.elements.initial_pick;
+  const {tray_rows, tray_cols} = form.elements;
+  if (tray_rows.validity.valid && tray_cols.validity.valid && initialPick.value === initialPick.dataset.suggested) {
+    initialPick.value = initialPick.dataset.suggested = `${tray_rows.value}×${tray_cols.value}×4`;
+  }
+}
+for (const key of ['infer_methods','tray_rows','tray_cols']) {
+  $('period-form').elements[key].onchange = renderInitialSlots;
+}
 $('period-form').onsubmit = guard(async event=>{
   event.preventDefault();
   await api('/api/period',{day:day(),profile:state.profile,...Object.fromEntries(new FormData(event.target))});
   $('period-dialog').close(); await load();
 },'period-notice');
-fields('phase_id').onchange = ()=>{
-  const phase=state.phases.find(x=>String(x.id)===fields('phase_id').value);
-  if (phase) { fields('pick_method').value=phase.pick_method; fields('place_method').value=phase.place_method; }
+fields('phase_id').onchange = fields('place_slot').onchange = fields('occurred').onchange = ()=>{
   void refreshLowerHint();
+  void refreshMethodHints();
 };
-fields('place_slot').onchange = fields('occurred').onchange = refreshLowerHint;
+fields('pick_slot').onchange = refreshMethodHints;
+fields('pick_method').onchange = fields('place_method').onchange = renderMethodHints;
 fields('lower_color').onchange = updateLowerReview;
 $('quick-results').onclick = event=>{
   const status=event.target.closest('[data-outcome]')?.dataset.outcome;
@@ -1096,6 +1255,17 @@ fields('failure_reason').onchange = ()=>{
   $('legacy-failure-note').hidden = true;
 };
 fields('color').onchange = ()=>{ updateCustomColor(); if (! $('custom-color').hidden) fields('color_custom').focus(); };
+$('record-images').onclick = event => {
+  const button = event.target.closest('[data-remove-field-photo]');
+  if (!button || savingRecord) return;
+  const id = Number(button.dataset.removeFieldPhoto);
+  const pending = !removedFieldPhotos.delete(id);
+  if (pending) removedFieldPhotos.add(id);
+  const figure = button.closest('figure');
+  figure.classList.toggle('photo-pending-removal', pending);
+  figure.querySelector('[data-photo-status]').textContent = pending ? '待移除（保存后生效）' : '现场照片默认附带';
+  button.textContent = pending ? '撤销移除' : '移除';
+};
 $('record-images').onchange = event=>{
   const id=Number(event.target.dataset.image);
   if (!id) return;
@@ -1187,7 +1357,12 @@ editDialog.addEventListener('paste',event=>{
   event.preventDefault();
   if (!savingRecord) addPhotos(files,true);
 });
-editDialog.addEventListener('close',()=>{ if (!editDialog.open) clearPendingPhotos(); });
+editDialog.addEventListener('close',()=>{
+  if (!editDialog.open) {
+    clearPendingPhotos();
+    removedFieldPhotos.clear();
+  }
+});
 editDialog.addEventListener('cancel',event=>{ if (savingRecord) event.preventDefault(); });
 
 editor.onsubmit = guard(async event=>{
@@ -1199,9 +1374,17 @@ editor.onsubmit = guard(async event=>{
   const profile = state.profile;
   savingRecord=true;
   submit.disabled=close.disabled=$('upload').disabled=true;
+  for (const button of $('record-images').querySelectorAll('[data-remove-field-photo]')) button.disabled = true;
   renderPendingPhotos();
   try {
     const values=Object.fromEntries(new FormData(editor));
+    for (const side of ['pick','place']) {
+      const key = `${side}_method`;
+      if (values[key]==='__auto__') {
+        values[`auto_${key}`] = true;
+        values[key] = '';
+      }
+    }
     if (state.options.record_usage) {
       values.record_usage = $('legacy-usage-control').hidden
         ? ($('debug-record').checked ? 'debug' : 'formal') : $('legacy-usage').value;
@@ -1216,8 +1399,13 @@ editor.onsubmit = guard(async event=>{
       if (!values.color) throw new Error('请填写新增颜色的名称');
     }
     values.photo_flags = Object.fromEntries(photoFlags);
+    values.remove_photos = [...removedFieldPhotos];
     const result=await api('/api/save',{day:day(),id:current,profile,...values,revision:recordRevision});
     current=result.id;
+    for (const button of $('record-images').querySelectorAll('[data-remove-field-photo]')) {
+      if (removedFieldPhotos.has(Number(button.dataset.removeFieldPhoto))) button.closest('figure').remove();
+    }
+    removedFieldPhotos.clear();
     const failures=[];
     for (const [index,{file}] of [...pendingPhotos].entries()) {
       try { await api(`/api/upload?${new URLSearchParams({id:current,name:file.name,profile})}`,file,true); }
@@ -1230,6 +1418,7 @@ editor.onsubmit = guard(async event=>{
     if (failures.length) {
       const payload=await api(`/api/record/${current}?${params({})}`);
       fillEditor(payload);
+      void refreshMethodHints();
       photoFeedback(`还有 ${pendingPhotos.length} 张未上传，可重试或移除。`,true);
       throw new Error(`记录已保存。照片上传失败 ${failures.join('；')}`);
     }
@@ -1240,6 +1429,7 @@ editor.onsubmit = guard(async event=>{
   } finally {
     savingRecord=false;
     submit.disabled=close.disabled=$('upload').disabled=false;
+    for (const button of $('record-images').querySelectorAll('[data-remove-field-photo]')) button.disabled = false;
     renderPendingPhotos();
   }
 },'editor-notice');

@@ -54,7 +54,8 @@ def number_from_id(task_id):
 
 
 def capture_time(day, directory):
-    capture = CAPTURE.fullmatch(directory or '')
+    capture = CAPTURE.fullmatch(directory or '') or re.fullmatch(
+        r'(?P<time>\d{2}-\d{2}-\d{2}-\d{6})_pf_[a-f0-9]{32}', directory or '')
     if capture:
         try:
             return datetime.strptime(f'{day} {capture["time"]}', '%Y-%m-%d %H-%M-%S-%f').isoformat(timespec='microseconds')
@@ -81,10 +82,16 @@ def source_record(day, directory, doc, unreadable=False):
         except (TypeError, ValueError):
             pass
     pick_slot, place_slot = (task.get(f'{name}_slot') or {} for name in ('pick', 'place'))
+    a, b = slot_value(pick_slot), slot_value(place_slot)
     source_warnings = []
+    if doc.get('station_log'):
+        source_warnings.append(f'站点日志：{doc["station_log"]}')
+    if doc.get('palletflow') and not doc.get('paths'):
+        source_warnings.append('暂无可确认关联的感知目录，可通过全天下载查看原始数据')
+    if doc.get('palletflow') and (not a or not b):
+        source_warnings.append('作业记录缺少取放格位，请现场核对')
     if unreadable:
         source_warnings.append('task.json 暂不可读，时间及格位来自目录名')
-    a, b = slot_value(pick_slot), slot_value(place_slot)
     if capture:
         if (a and a != capture['pick']) or (b and b != capture['place']):
             source_warnings.append('JSON 格位与目录名不一致，需核对')
@@ -94,10 +101,13 @@ def source_record(day, directory, doc, unreadable=False):
             'task_number': number_from_id(str(task.get('task_id') or '')), 'pick_slot': a, 'place_slot': b,
             'robot_pallet': str(place_slot.get('pallet') or ''), 'robot_station': str(place_slot.get('station') or ''),
             'job_id': str(task.get('job_id') or ''), 'pick_status': str(pick.get('status') or '未知'),
+            'robot_pick_method': pick['method'] if pick.get('method') in PICK_METHODS else '',
+            'robot_place_method': place['method'] if place.get('method') in PLACE_METHODS else '',
             'place_status': str(place.get('status') or '未知'), 'robot_pick_code': str(result_pick.get('code') or ''),
             'robot_place_code': str(result_place.get('code') or ''),
             'robot_message': ' / '.join(str(x.get('message')) for x in (result_pick, result_place) if x.get('message')),
-            'source_warning': '；'.join(source_warnings), 'source_ready': int(bool(doc))}
+            'source_warning': '；'.join(source_warnings), 'source_ready': int(bool(doc)),
+            **({'source_aliases': doc['source_aliases']} if doc.get('source_aliases') else {})}
 
 
 SCHEMA = '''
@@ -128,6 +138,9 @@ CREATE TABLE IF NOT EXISTS records (
  robot_pick_code TEXT NOT NULL DEFAULT '', robot_place_code TEXT NOT NULL DEFAULT '',
  robot_message TEXT NOT NULL DEFAULT '', source_warning TEXT NOT NULL DEFAULT '', source_ready INTEGER NOT NULL DEFAULT 0,
  UNIQUE(day, seq), UNIQUE(day, source)
+);
+CREATE TABLE IF NOT EXISTS record_source_aliases (
+ day TEXT NOT NULL, alias TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY(day, alias)
 );
 CREATE TABLE IF NOT EXISTS evidence (
  id INTEGER PRIMARY KEY AUTOINCREMENT, record_id INTEGER NOT NULL REFERENCES records(id), label TEXT NOT NULL,
@@ -168,6 +181,122 @@ def lower_color_hint(history, row):
     return {}
 
 
+def initial_occupancy(text):
+    text = str(text).strip()
+    if text == '空盘':
+        return []
+    if shape := re.fullmatch(r'([1-9]\d?)\s*[xX×]\s*([1-9]\d?)\s*[xX×]\s*([1-9]\d?)', text):
+        rows, cols, layers = map(int, shape.groups())
+        if rows * cols * layers <= 1000:
+            return [f'{r}-{c}-{z}' for r in range(1, rows + 1) for c in range(1, cols + 1)
+                    for z in range(1, layers + 1)]
+    slots = re.split(r'[\s,，、]+', text)
+    if len(slots) <= 1000 and all(SLOT.fullmatch(slot) for slot in slots):
+        return sorted(set(slots))
+    raise ValueError('初始箱位请填「空盘」、满盘尺寸（如 3×3×4）或各个格位（如 1-1-1，1-2-1），最多 1000 个格位')
+
+
+def tray_dimension(payload, key):
+    value = str(payload.get(key, 3)).strip()
+    if not re.fullmatch(r'[1-9]\d?', value):
+        raise ValueError('托盘每层行数、列数须为 1 至 99 的整数')
+    return int(value)
+
+
+def current_round(history, target):
+    if not target.get('job_id'):
+        return []
+    same_job = [row for row in history if row['job_id'] == target['job_id']]
+    seen = set()
+    previous_number = None
+    start = 0
+    for index, row in enumerate([*same_job, target]):
+        number = row['task_number']
+        pick, place = row['pick_slot'], row['place_slot']
+        if not (re.fullmatch(r'[0-9]{1,12}', number) and SLOT.fullmatch(pick) and SLOT.fullmatch(place)):
+            continue
+        number = int(number)
+        route = number, pick, place
+        # A repeated route after the queue wraps bounds a new likely round. Same-task retries stay together.
+        if previous_number is not None and number < previous_number and route in seen:
+            start = index
+        seen.add(route)
+        previous_number = number
+    return same_job[start:]
+
+
+def method_hint(side, saved, slot, initial, history, tray_rows, tray_cols):
+    direct, lateral = PICK_METHODS if side == 'pick' else PLACE_METHODS
+    if logged := saved.get(f'robot_{side}_method'):
+        return {'method': logged, 'source': 'log'}
+    if saved.get(f'{side}_status') == '未执行':
+        return {'reason': '机器人日志显示该动作未执行'}
+    if not SLOT.fullmatch(slot):
+        return {'reason': '缺少有效格位'}
+    r, c, layer = map(int, slot.split('-'))
+    standard = initial is None and bool(re.search(r'_pf_[a-f0-9]{32}$', saved.get('source') or ''))
+    if standard or initial is not None:
+        if r > tray_rows or c > tray_cols:
+            return {'reason': f'{slot} 超出托盘每层 {tray_rows} 行 × {tray_cols} 列，请核对格位或阶段设置'}
+    if standard:
+        # Start with a full pick row and assume placement fills from column 1.
+        columns = range(1, tray_cols + 1) if side == 'pick' else range(1, c)
+        initial = [f'{r}-{col}-{layer}' for col in columns]
+    if initial is None:
+        return {'reason': '本阶段未设置初始箱位'}
+    occupied = set(initial)
+    uncertain = set()
+    unverified_neighbors = set()
+    batch = saved.get('job_id')
+    expected_neighbor = f'{r}-{c - 1}-{layer}' if standard and side == 'place' and c > 1 else None
+    for row in history:
+        # A stage describes one physical batch. Mixing job lists can indicate a reset.
+        if row['job_id']:
+            if batch and row['job_id'] != batch:
+                return {'reason': '本阶段包含多个作业，初始箱位需重新确认'}
+            batch = row['job_id']
+        status = row[f'{side}_status']
+        if status == '未执行' and row['outcome'] != '放置成功':
+            continue
+        prior = row[f'{side}_slot']
+        if not SLOT.fullmatch(prior):
+            if standard:
+                continue  # Unknown past positions do not establish which neighbor changed.
+            return {'reason': '前序记录缺少格位'}
+        confirmed = row['outcome'] == '放置成功' or (side == 'pick' and row['outcome'] == '放置失败'
+                                                      and row['issue'] != '抓取失败')
+        if standard and row['outcome'] == '待确认' and status == '成功':
+            confirmed = True
+        unverified_neighbors.discard(prior)
+        if confirmed and status not in ('失败', '未执行', '中断', '执行中'):
+            uncertain.discard(prior)
+            if side == 'pick':
+                occupied.discard(prior)
+            else:
+                occupied.add(prior)
+        elif prior == expected_neighbor and (row['outcome'] == '待确认' or
+                                              (row['outcome'] == '放置失败' and row['issue'] == '放偏')) and status not in ('失败', '中断', '执行中'):
+            occupied.add(prior)
+            unverified_neighbors.add(prior)
+        else:
+            uncertain.add(prior)
+    neighbors = [f'{r}-{col}-{layer}' for col in (c - 1, c + 1) if 1 <= col <= tray_cols]
+    if uncertain.intersection([slot, *neighbors]):
+        return {'reason': '目标格或相邻格的前序结果待核对'}
+    if (slot in occupied) != (side == 'pick'):
+        return {'reason': '目标格的箱位状态与本次动作不符'}
+    occupied_neighbors = [neighbor for neighbor in neighbors if neighbor in occupied]
+    if len(occupied_neighbors) == 2:
+        return {'reason': '左右相邻格都有箱，需现场确认'}
+    neighbor = '、'.join(occupied_neighbors)
+    reason = f'{slot} 相邻格 {neighbor} 有箱' if neighbor else f'{slot} 同排同层左右邻格为空'
+    if standard:
+        reason = (f'按 {tray_cols} 列满排拆垛推测，' if side == 'pick' else '按本轮从第 1 列开始码垛推测，') + reason
+        if unverified_neighbors.intersection(neighbors):
+            reason = f'按本轮码放顺序推测 {neighbor} 有箱，邻箱实际位置待核对'
+    return {'method': lateral if neighbor else direct, 'source': 'layout', 'reason': reason}
+
+
 class RecordConflict(ValueError):
     """A tester is saving a snapshot that is no longer current."""
 
@@ -202,10 +331,18 @@ class Store:
                 ('created_by', "TEXT NOT NULL DEFAULT ''"),
                 ('updated_by', "TEXT NOT NULL DEFAULT ''"),
                 ('updated_at', "TEXT NOT NULL DEFAULT ''"),
+                ('robot_pick_method', "TEXT NOT NULL DEFAULT ''"),
+                ('robot_place_method', "TEXT NOT NULL DEFAULT ''"),
             ):
                 if column not in columns:
                     conn.execute(f'ALTER TABLE records ADD COLUMN {column} {definition}')
 
+            columns = {column['name'] for column in conn.execute('PRAGMA table_info(phases)')}
+            if 'initial_slots' not in columns:
+                conn.execute("ALTER TABLE phases ADD COLUMN initial_slots TEXT NOT NULL DEFAULT ''")
+            for column in ('tray_rows', 'tray_cols'):
+                if column not in columns:
+                    conn.execute(f'ALTER TABLE phases ADD COLUMN {column} INTEGER NOT NULL DEFAULT 3')
             columns = {column['name'] for column in conn.execute('PRAGMA table_info(evidence)')}
             if 'export_selected' not in columns:
                 conn.execute('ALTER TABLE evidence ADD COLUMN export_selected INTEGER NOT NULL DEFAULT 0 CHECK(export_selected IN (0,1))')
@@ -261,8 +398,18 @@ class Store:
             place = str(payload.get('place_method', '')).strip()[:80]
             if not pick or not place:
                 raise ValueError('请填写本阶段的拆垛和码垛方式')
-            conn.execute('INSERT INTO phases(day,name,pick_method,place_method,conditions,started) VALUES (?,?,?,?,?,?)',
-                         (day, name, pick, place, str(payload.get('conditions', ''))[:2000], start))
+            tray_rows, tray_cols = (tray_dimension(payload, key) for key in ('tray_rows', 'tray_cols'))
+            initial_slots = ''
+            if payload.get('infer_methods') == 'on':
+                layout = {side: initial_occupancy(payload.get(f'initial_{side}', '')) for side in ('pick', 'place')}
+                for slot in (*layout['pick'], *layout['place']):
+                    row, col, _ = map(int, slot.split('-'))
+                    if row > tray_rows or col > tray_cols:
+                        raise ValueError(f'初始箱位 {slot} 超出托盘每层 {tray_rows} 行 × {tray_cols} 列')
+                initial_slots = json.dumps(layout)
+            conn.execute('INSERT INTO phases(day,name,pick_method,place_method,conditions,started,initial_slots, tray_rows, tray_cols) '
+                         'VALUES (?,?,?,?,?,?,?,?,?)', (day, name, pick, place, str(payload.get('conditions', ''))[:2000],
+                         start, initial_slots, tray_rows, tray_cols))
 
     def setup(self, day):
         with self.connect(write=True) as conn:
@@ -273,23 +420,48 @@ class Store:
         added = updated = 0
         with self.connect(write=True) as conn:
             for fields in sources:
-                existing = conn.execute('SELECT id,edited,source_ready FROM records WHERE day=? AND source=?',
-                                        (day, fields['source'])).fetchone()
+                aliases = fields.get('source_aliases', ())
+                source = fields['source']
+                if aliases or re.search(r'_pf_[a-f0-9]{32}$', source):
+                    names = (source, *aliases)
+                    for name in names:
+                        candidate = conn.execute('SELECT source FROM record_source_aliases WHERE day=? AND alias=?',
+                                                 (day, name)).fetchone()
+                        candidate = candidate['source'] if candidate else name
+                        if conn.execute('SELECT 1 FROM records WHERE day=? AND source=?', (day, candidate)).fetchone():
+                            source = candidate
+                            break
+                    fields = {k: v for k, v in fields.items() if k != 'source_aliases'}
+                    fields['source'] = source
+                    if aliases:
+                        conn.executemany('INSERT OR IGNORE INTO record_source_aliases VALUES (?, ?, ?)',
+                                         ((day, name, source) for name in names if name != source))
+                existing = conn.execute('SELECT id,edited,source_ready,pick_slot,place_slot FROM records WHERE day=? AND source=?',
+                                        (day, source)).fetchone()
                 if existing and existing['source_ready'] and not fields['source_ready']:
                     continue
                 if existing:
                     partial = {k: v for k, v in fields.items() if k not in {'source', 'task_number', 'pick_slot', 'place_slot'}}
+                    for slot in ('pick_slot', 'place_slot'):
+                        if fields[slot] and (not existing['edited'] or not existing[slot]):
+                            partial[slot] = fields[slot]
                     if not existing['edited']:
-                        partial.update({k: fields[k] for k in ('task_number', 'pick_slot', 'place_slot')})
+                        partial['task_number'] = fields['task_number']
                         if captured := capture_time(day,fields['source']):
                             partial['occurred'] = captured
                     self._update(conn, existing['id'], partial)
                     updated += 1
                 else:
                     occurred = capture_time(day,fields['source']) or day + 'T00:00:00'
+                    if re.search(r'_pf_[a-f0-9]{32}$', source):
+                        fields = {**fields, 'pick_method': '', 'place_method': ''}
                     self._insert(conn, day, occurred, **fields)
                     added += 1
         return {'added': added, 'refreshed': updated}
+
+    def source_aliases(self, day):
+        with self.connect() as conn:
+            return dict(conn.execute('SELECT alias, source FROM record_source_aliases WHERE day=?', (day,)).fetchall())
 
     @staticmethod
     def _update(conn, rid, fields):
@@ -318,8 +490,6 @@ class Store:
         fields['quality'] = PLACEMENT_QUALITY.get(fields['outcome'], '未放置' if unplaced else '未确认')
         fields['color'] = color_name(fields['color']) or '未知'
         fields['lower_color'] = color_name(fields['lower_color'])
-        if fields['outcome'] not in ('待确认', '执行异常') and not all(fields[k] for k in ('pick_slot', 'place_slot')):
-            raise ValueError('请填写取箱、放箱位置')
         fields = {k: v[:4000] if k in ('description', 'notes') else v[:100] for k, v in fields.items()}
         fields.update(occurred=occurred, edited=1)
         if 'record_usage' in payload:
@@ -337,15 +507,40 @@ class Store:
         if not isinstance(photo_flags, dict) or any(not isinstance(key, str) or not key.isascii() or not key.isdecimal() or len(key)>18
                                                    or type(value) is not bool for key,value in photo_flags.items()):
             raise ValueError('照片导出标记无效')
-        if rid is None and photo_flags:
+        remove_photos = payload.get('remove_photos', [])
+        if not isinstance(remove_photos, list) or any(
+                type(photo) is not int or not 0 < photo <= 2**63 - 1 for photo in remove_photos):
+            raise ValueError('待移除的照片编号无效')
+        if rid is None and (photo_flags or remove_photos):
             raise ValueError('请先保存照片所属记录')
         with self.connect(write=True) as conn:
+            previous = None
+            if rid is not None:
+                previous = conn.execute('SELECT * FROM records WHERE id=? AND day=?', (rid, day)).fetchone()
+                if actor:
+                    check_revision(previous, payload.get('revision'))
+                if not previous:
+                    raise ValueError('本日期没有这条记录')
+            if previous and previous['source']:
+                # Sync may have filled a blank slot after the editor loaded.
+                for slot in ('pick_slot', 'place_slot'):
+                    if not fields[slot]:
+                        fields[slot] = previous[slot]
+            elif fields['outcome'] not in ('待确认', '执行异常') and not (fields['pick_slot'] and fields['place_slot']):
+                raise ValueError('请填写取箱、放箱位置')
             self._setup(conn, day)
             if payload.get('phase_id'):
                 phase = conn.execute('SELECT id FROM phases WHERE day=? AND id=?', (day, int(payload['phase_id']))).fetchone()
                 if not phase:
                     raise ValueError('无效的阶段')
                 fields['phase_id'] = phase['id']
+            automatic = [side for side in ('pick', 'place') if payload.get(f'auto_{side}_method') is True]
+            if automatic:
+                phase = fields.get('phase_id') or (previous['phase_id'] if previous else self._active(conn, 'phases', day, occurred)['id'])
+                hints = self._method_hints(conn, day, {'id': rid, 'occurred': occurred, 'phase_id': phase, **{
+                    f'{side}_slot': fields[f'{side}_slot'] for side in ('pick', 'place')}}, previous)
+                for side in automatic:
+                    fields[f'{side}_method'] = hints.get(side, {}).get('method', '')
             conn.executemany('INSERT OR IGNORE INTO box_colors(name) VALUES (?)',
                              ((name,) for name in (fields['color'], fields['lower_color']) if name and name not in COLORS))
             if rid is None:
@@ -354,11 +549,6 @@ class Store:
                 if actor:
                     fields.update(audit(actor), created_by=actor, revision=1)
                 return self._insert(conn, day, occurred, **fields)
-            previous = conn.execute('SELECT * FROM records WHERE id=? AND day=?', (rid, day)).fetchone()
-            if actor:
-                check_revision(previous, payload.get('revision'))
-            if not previous:
-                raise ValueError('本日期没有这条记录')
             if payload.get('record_usage') == 'legacy' and record_usage(previous) != 'legacy':
                 raise ValueError('该记录用途已变更，请重新打开编辑窗口')
             if fields['outcome'] == '执行异常' and not unplaced:
@@ -369,6 +559,13 @@ class Store:
                                        (int(selected),int(image_id),rid)).rowcount
                 if not changed:
                     raise ValueError('机器人照片不属于当前记录，请重新打开编辑窗口')
+            for photo in dict.fromkeys(remove_photos):
+                # Remove the attachment in the save transaction. Keep the underlying file
+                # available to downloads and exports that already captured an evidence snapshot.
+                removed = conn.execute("DELETE FROM evidence WHERE id=? AND record_id=? AND kind='现场'",
+                                       (photo, rid)).rowcount
+                if not removed:
+                    raise ValueError('现场照片已移除或不属于当前记录，请重新打开编辑窗口')
             fields['revision'] = previous['revision'] + 1
             if actor:
                 fields.update(audit(actor), created_by=previous['created_by'] or actor)
@@ -420,6 +617,45 @@ class Store:
         position = (occurred,saved.get('seq',float('inf')))
         return lower_color_hint([row for row in rows if row['id']!=rid and (row['occurred'],row['seq'])<position],target)
 
+    def preview_methods(self, day, payload):
+        with self.connect() as conn:
+            return self._method_hints(conn, day, payload)
+
+    def _method_hints(self, conn, day, payload, previous=None):
+        rid = int(payload.get('id') or 0)
+        if rid and previous is None:
+            previous = conn.execute('SELECT * FROM records WHERE id=? AND day=?', (rid, day)).fetchone()
+        saved = dict(previous) if previous else {}
+        when = timestamp(payload['occurred'])
+        if saved.get('source'):
+            when = capture_time(day, saved['source']) or saved['occurred']
+        if when[:10] != day:
+            return {}
+        phase = conn.execute('SELECT * FROM phases WHERE day=? AND id=?', (day, int(payload['phase_id'] or 0))).fetchone()
+        if phase is None:
+            return {}
+        history = []
+        layout = json.loads(phase['initial_slots']) if phase['initial_slots'] and when >= phase['started'] else {}
+        if when >= phase['started'] and (layout or re.search(r'_pf_[a-f0-9]{32}$', saved.get('source') or '')):
+            history = [dict(row) for row in conn.execute(
+                'SELECT * FROM records WHERE day=? AND phase_id=? AND id!=?', (day, phase['id'], rid))]
+            for row in history:
+                row['occurred'] = capture_time(day, row['source']) or row['occurred']
+            position = when, saved.get('seq', float('inf'))
+            history = sorted((row for row in history if phase['started'] <= row['occurred']
+                              and (row['occurred'], row['seq']) < position),
+                             key=lambda row: (row['occurred'], row['seq']))
+        slots = {f'{side}_slot': str(payload[f'{side}_slot']).strip() for side in ('pick', 'place')}
+        if history and not layout:
+            history = current_round(history, {**saved, **slots})
+        tray_rows, tray_cols = phase['tray_rows'], phase['tray_cols']
+        # Keep custom layouts saved before tray dimensions were introduced usable.
+        for slot in (*layout.get('pick', ()), *layout.get('place', ())):
+            row, col, _ = map(int, slot.split('-'))
+            tray_rows, tray_cols = max(tray_rows, row), max(tray_cols, col)
+        return {side: method_hint(side, saved, slots[f'{side}_slot'], layout.get(side), history, tray_rows, tray_cols)
+                for side in ('pick', 'place')}
+
     def colors(self):
         with self.connect() as conn:
             prior = {row[0] for row in conn.execute("SELECT name FROM box_colors UNION SELECT color FROM records UNION SELECT lower_color FROM records") if row[0]}
@@ -439,7 +675,8 @@ class Store:
             if (manual['pick_slot'], manual['place_slot']) != (auto['pick_slot'], auto['place_slot']):
                 raise ValueError('两条记录的取放位置不一致')
             keys = ('source','source_time','task_id','job_id','robot_pallet','robot_station','pick_status','place_status',
-                    'robot_pick_code','robot_place_code','robot_message','source_warning','source_ready')
+                    'robot_pick_code','robot_place_code','robot_message','source_warning','source_ready',
+                    'robot_pick_method','robot_place_method')
             updates = {key: auto[key] for key in keys}
             if not manual['task_number']:
                 updates['task_number'] = auto['task_number']

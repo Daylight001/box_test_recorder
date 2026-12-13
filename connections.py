@@ -21,6 +21,7 @@ class Endpoint:
     root: str = ROBOT_ROOT
     port: int = 22
     scan_mode: str = 'ssh'
+    data_format: str = 'legacy'
 
     @classmethod
     def parse(cls, payload):
@@ -40,12 +41,19 @@ class Endpoint:
         scan_mode = payload.get('scan_mode', 'ssh')
         if scan_mode not in ('ssh', 'sftp'):
             raise ValueError('请选择有效的扫描方式')
-        return cls(host, user, str(root), port, scan_mode)
+        data_format = payload.get('data_format', 'legacy')
+        if data_format not in ('legacy', 'palletflow'):
+            raise ValueError('请选择有效的数据格式')
+        if data_format == 'palletflow' and scan_mode != 'ssh':
+            raise ValueError('PalletFlow 作业同步需要 SSH 扫描，照片和原始文件通过 SFTP 读取')
+        return cls(host, user, str(root), port, scan_mode, data_format)
 
     @property
     def key(self):
         address = asdict(self)
         del address['scan_mode']
+        if self.data_format == 'legacy':
+            del address['data_format']
         return hashlib.sha256(json.dumps(address, sort_keys=True).encode()).hexdigest()[:24]
 
 

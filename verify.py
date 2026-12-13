@@ -18,7 +18,7 @@ from connections import ConnectionSettings, Endpoint, SUPPORTED_PASSWORD_STORAGE
 from openpyxl import load_workbook
 from PIL import Image
 
-from model import Store, filtered, metrics, summaries
+from model import Store, filtered, metrics, source_record, summaries
 from reports import build_export
 from robot_data import DownloadInterrupted, Jobs, SftpSource, LocalSource, RecordSync, disk_path, download, photo_color_hint, save_image, scan, zip_download
 
@@ -420,6 +420,153 @@ class Verification(unittest.TestCase):
         self.assertEqual(reader.refresh(DAY)['refreshed'],1)
         self.assertEqual(len(self.store.rows(DAY)),2)
 
+    def test_save_synced_placement_without_slots_and_fill_late_slots(self):
+        source = '10-00-00-000001_pf_' + 'a' * 32
+        initial = source_record(DAY, source, {'palletflow': True})
+        self.store.ingest(DAY, [initial])
+        row, = self.store.rows(DAY)
+        rid = row['id']
+        blank = self.form('10:00:00', '05', pick_slot='', place_slot='')
+        self.store.save(blank, rid)
+        row, = self.store.rows(DAY)
+        self.assertEqual((row['outcome'], row['pick_slot'], row['place_slot']), ('放置成功', '', ''))
+
+        self.store.ingest(DAY, [{**initial, 'pick_slot': '1-2-3'}])
+        # The first slot was filled by sync while the editor was still open.
+        self.store.save({**blank, 'outcome': '放置失败'}, rid)
+        row, = self.store.rows(DAY)
+        self.assertEqual((row['outcome'], row['pick_slot'], row['place_slot']), ('放置失败', '1-2-3', ''))
+
+        self.store.save({**blank, 'pick_slot': '2-2-1'}, rid)
+        self.store.ingest(DAY, [{**initial, 'pick_slot': '1-2-3', 'place_slot': '1-1-2'}])
+        self.store.ingest(DAY, [initial])
+        row, = self.store.rows(DAY)
+        self.assertEqual((row['pick_slot'], row['place_slot']), ('2-2-1', '1-1-2'))
+        with self.assertRaisesRegex(ValueError, '格位使用行-列-层'):
+            self.store.save({**blank, 'pick_slot': '错误'}, rid)
+
+        with self.assertRaisesRegex(ValueError, '请填写取箱、放箱位置'):
+            self.store.save(blank)
+        manual = self.store.save({**blank, 'outcome': '待确认'})
+        with self.assertRaisesRegex(ValueError, '请填写取箱、放箱位置'):
+            self.store.save(blank, manual)
+
+    def test_incomplete_snapshot_does_not_clear_unedited_slots(self):
+        source = '10-00-00-000002_pf_' + 'b' * 32
+        initial = source_record(DAY, source, {'palletflow': True})
+        self.store.ingest(DAY, [{**initial, 'pick_slot': '1-2-3', 'place_slot': '1-1-2'}])
+        self.store.ingest(DAY, [{**initial, 'place_slot': '2-2-1'}])
+        row, = self.store.rows(DAY)
+        self.assertEqual((row['edited'], row['pick_slot'], row['place_slot']), (0, '1-2-3', '2-2-1'))
+
+    def test_method_suggestions_replay_one_tray_batch_and_keep_manual_values(self):
+        self.store.add_phase(DAY, {'name':'满盘到空盘','started':DAY+'T09:59:00',
+                                   'pick_method':'双臂直抓','place_method':'侧推式放','infer_methods':'on',
+                                   'initial_pick':'1×3×1','initial_place':'空盘'})
+        phase = self.store.setup(DAY)['phases'][-1]['id']
+        def record(second, slot, **updates):
+            return self.form(f'10:00:{second:02}','05',phase_id=phase,pick_slot=slot,place_slot=slot,**updates)
+
+        first = record(0,'1-1-1',auto_pick_method=True,auto_place_method=True)
+        hints = self.store.preview_methods(DAY,first)
+        self.assertEqual((hints['pick']['method'],hints['place']['method']),('侧拉式抓','双臂直放'))
+        rid = self.store.save(first)
+        saved, = self.store.rows(DAY)
+        self.assertEqual((saved['pick_method'],saved['place_method']),('侧拉式抓','双臂直放'))
+        second = record(1,'1-2-1',pick_method='双臂直抓',auto_place_method=True)
+        hints = self.store.preview_methods(DAY,second)
+        self.assertEqual((hints['pick']['method'],hints['place']['method']),('侧拉式抓','侧推式放'))
+        self.store.save(second)
+        hints = self.store.preview_methods(DAY,record(2,'1-3-1'))
+        self.assertEqual((hints['pick']['method'],hints['place']['method']),('双臂直抓','侧推式放'))
+        self.assertEqual(self.store.rows(DAY)[1]['pick_method'],'双臂直抓')
+        self.store.save({**first,'auto_pick_method':False,'pick_method':'双臂直抓','outcome':'待确认'},rid)
+        hints = self.store.preview_methods(DAY,second)
+        self.assertNotIn('method',hints['place'])
+        self.assertIn('相邻格',hints['pick']['reason'])
+
+    def test_synced_method_suggestions_need_no_log_or_stage_layout(self):
+        def synced(second, pick, place):
+            directory = f'10-00-{second:02}-000001_pf_' + str(second) * 32
+            def slot(value):
+                row, col, layer = map(int, value.split('-'))
+                return {'row': row, 'col': col, 'layer': layer}
+            self.store.ingest(DAY, [source_record(DAY, directory, {'palletflow':True, 'task':{
+                'job_id':'same-batch', 'pick_slot':slot(pick), 'place_slot':slot(place)}})])
+            return next(row for row in self.store.rows(DAY) if row['source'] == directory)
+
+        first = synced(0,'1-3-3','1-1-1')
+        hints = self.store.preview_methods(DAY, first)
+        self.assertEqual((hints['pick']['method'],hints['place']['method']),('侧拉式抓','双臂直放'))
+        self.store.save({**first, 'outcome':'放置成功', 'auto_pick_method':True, 'auto_place_method':True}, first['id'])
+        second = synced(1,'1-2-3','1-2-1')
+        hints = self.store.preview_methods(DAY, second)
+        self.assertEqual((hints['pick']['method'],hints['place']['method']),('侧拉式抓','侧推式放'))
+        self.store.save({**second, 'outcome':'放置成功', 'auto_pick_method':True, 'auto_place_method':True}, second['id'])
+        third = synced(2,'1-1-3','1-3-1')
+        hints = self.store.preview_methods(DAY, third)
+        self.assertEqual((hints['pick']['method'],hints['place']['method']),('双臂直抓','侧推式放'))
+        self.store.save({**second, 'outcome':'执行异常'}, second['id'])
+        hints = self.store.preview_methods(DAY, third)
+        self.assertIn('前序结果待核对',hints['place']['reason'])
+        self.assertEqual(self.store.rows(DAY)[-1]['outcome'],'待确认')
+
+        isolated_later = synced(3,'2-1-2','2-2-1')
+        self.assertEqual(self.store.preview_methods(DAY, isolated_later)['place']['method'],'侧推式放')
+
+    def test_method_suggestions_use_stage_dimensions_and_restart_repeated_routes(self):
+        phase_args = {'name':'按轮码放','started':DAY+'T09:59:00','pick_method':'双臂直抓',
+                      'place_method':'侧推式放','tray_rows':'1','tray_cols':'2'}
+        default = self.store.setup(DAY)['phases'][0]
+        self.assertEqual((default['tray_rows'], default['tray_cols']), (3, 3))
+        with self.assertRaisesRegex(ValueError, '行数、列数'):
+            self.store.add_phase(DAY, {**phase_args, 'tray_rows':'0'})
+        with self.assertRaisesRegex(ValueError, '初始箱位.*超出'):
+            self.store.add_phase(DAY, {**phase_args,'infer_methods':'on','initial_pick':'3×3×4','initial_place':'空盘'})
+        self.store.add_phase(DAY, phase_args)
+        phase = self.store.setup(DAY)['phases'][-1]
+        self.assertEqual((phase['tray_rows'], phase['tray_cols']), (1,2))
+
+        def synced(second, task, col, outcome='待确认', issue=''):
+            directory = f'10-00-{second:02}-000001_pf_' + str(second) * 32
+            self.store.ingest(DAY, [source_record(DAY, directory, {'palletflow':True, 'task':{
+                'task_id':f'A-B-{task}', 'job_id':'job', 'pick_slot':{'row':1,'col':3-col,'layer':1},
+                'place_slot':{'row':1,'col':col,'layer':4}}})])
+            row = next(row for row in self.store.rows(DAY) if row['source'] == directory)
+            self.store.save({**row,'outcome':outcome,'issue':issue},row['id'])
+            return row
+
+        synced(1,28,1,'放置成功')
+        synced(2,29,2,'放置成功')
+        first = synced(3,28,1,'放置失败','放偏')
+        hints = self.store.preview_methods(DAY,first)
+        self.assertEqual((hints['pick']['method'],hints['place']['method']),('侧拉式抓','双臂直放'))
+        second = synced(4,29,2)
+        hints = self.store.preview_methods(DAY,second)
+        self.assertEqual((hints['pick']['method'],hints['place']['method']),('双臂直抓','侧推式放'))
+        self.assertIn('邻箱实际位置待核对',hints['place']['reason'])
+        for slot in ('2-1-4','1-3-4'):
+            self.assertIn('超出托盘',self.store.preview_methods(DAY,{**second,'place_slot':slot})['place']['reason'])
+        self.store.save({**first,'outcome':'执行异常','issue':'抓取失败'},first['id'])
+        self.assertIn('待核对',self.store.preview_methods(DAY,second)['place']['reason'])
+
+    def test_live_method_log_takes_priority_without_overwriting_confirmed_method(self):
+        source = '10-00-00-000001_pf_' + '3' * 32
+        incoming = source_record(DAY,source,{'palletflow':True,'pick':{'method':'侧拉式抓','status':'成功'},
+                                            'place':{'status':'未执行'}})
+        self.store.ingest(DAY,[incoming])
+        row, = self.store.rows(DAY)
+        self.assertEqual((row['pick_method'],row['place_method']),('',''))
+        payload = {**row,'auto_pick_method':True,'auto_place_method':True}
+        hints = self.store.preview_methods(DAY,payload)
+        self.assertEqual(hints['pick'],{'method':'侧拉式抓','source':'log'})
+        self.assertIn('未执行',hints['place']['reason'])
+        self.store.save(payload,row['id'])
+        self.store.ingest(DAY,[{**incoming,'robot_pick_method':'双臂直抓'}])
+        saved, = self.store.rows(DAY)
+        self.assertEqual(saved['pick_method'],'侧拉式抓')
+        self.assertEqual(self.store.preview_methods(DAY,saved)['pick']['method'],'双臂直抓')
+
     def test_robot_directory_time_and_custom_color(self):
         dirname = '17-14-58-807159_1-2-3_to_1-1-2'
         folder = self.fixture(dirname, '05')
@@ -684,6 +831,36 @@ class Verification(unittest.TestCase):
             self.store.save({**self.form('10:05:00','09'),'photo_flags':{str(grab):False}},other)
         self.store.save({**form,'photo_flags':{str(grab):False}},rid)
         self.assertEqual(included(),['现场照片'])
+
+    def test_remove_saved_field_photos_on_save_only(self):
+        form = self.form('10:00:00', '05')
+        rid = self.store.save(form)
+        other = self.store.save(self.form('10:05:00', '09'))
+        image = io.BytesIO()
+        Image.new('RGB', (16, 16), 'yellow').save(image, 'PNG')
+        data = image.getvalue()
+        unwanted = save_image(self.store, rid, data, '误传照片', '现场')
+        keep = save_image(self.store, rid, data, '保留照片', '现场')
+        grab = save_image(self.store, rid, data, '机器人抓取', 'pick', 'pick/1')
+        unrelated = save_image(self.store, other, data, '其他记录', '现场')
+        stored = self.store.images / self.store.image(unwanted)['file']
+
+        self.store.save(form, rid)
+        for invalid in (unrelated, grab):
+            with self.assertRaisesRegex(ValueError, '不属于当前记录'):
+                self.store.save({**form, 'notes':'这次保存应回滚', 'remove_photos':[unwanted, invalid]}, rid)
+            self.assertIsNotNone(self.store.image(unwanted))
+            self.assertNotEqual(self.store.rows(DAY)[0]['notes'], '这次保存应回滚')
+
+        revision = self.store.rows(DAY)[0]['revision']
+        self.store.save({**form, 'revision':revision, 'remove_photos':[unwanted]}, rid, actor='tester')
+        self.assertIsNone(self.store.image(unwanted))
+        self.assertTrue(stored.is_file())  # Earlier download snapshots can still read it.
+        self.assertEqual([photo['id'] for photo in self.store.rows(DAY)[0]['evidence']], [keep, grab])
+        self.assertIsNotNone(self.store.image(unrelated))
+        _, _, result = package(self.store, {'day':DAY, 'parts':'photos,portable'})
+        exported = parse(result)[0]['records'][0]['photos']
+        self.assertEqual([photo['label'] for photo in exported], ['保留照片'])
 
     def test_delivery_photo_names_and_legacy_import(self):
         rid = self.store.save(self.form('11:54:15','05'))

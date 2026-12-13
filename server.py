@@ -42,11 +42,15 @@ ACCOUNT = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}')
 HEX_JOB = r'[a-f0-9]{32}'
 READ = {'/api/health', '/api/state', '/api/delivery-sources', '/api/delivery-preview', '/api/delivery-records',
         '/api/jobs', '/api/jobs/latest', '/export/materials', '/export/pdf', '/export/xlsx', '/export/csv', '/export/zip'}
-WRITE = {'/api/save', '/api/link', '/api/lower-color', '/api/period', '/api/photos', '/api/upload',
+WRITE = {'/api/save', '/api/link', '/api/lower-color', '/api/method-hints', '/api/period', '/api/photos', '/api/upload',
          '/api/scan', '/api/download-catalog', '/api/download', '/api/download-control', '/api/retry-download',
          '/api/import-delivery'}
 PRIVATE_NETWORKS = tuple(ipaddress.IPv4Network(net) for net in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16'))
 CONNECTION_WRITE = {'/api/server-connection/test','/api/server-connection/save'}
+
+
+class RobotOperatorRequired(PermissionError):
+    pass
 
 
 class SourceChanged(Exception):
@@ -175,9 +179,13 @@ class SharedService:
             self.clients.add(ipaddress.IPv4Address('127.0.0.1'))
         self.sessions = Sessions(args.accounts)
         self.robots = None
+        self.robot_operators = set()
         if args.robot_targets:
-            if len(self.sessions.users) != 1:
-                raise ValueError('真机服务器模式只允许一个操作账号，请使用独立账号文件')
+            self.robot_operators = set(args.robot_operator)
+            if not self.robot_operators and len(self.sessions.users) == 1:
+                self.robot_operators = set(self.sessions.users)
+            if not self.robot_operators or not self.robot_operators <= self.sessions.users.keys():
+                raise ValueError('真机服务器的多账号部署须配置有效的机器人操作员（--robot-operator）')
             self.robots = RobotConnections(args.data_dir.resolve(), args.robot_targets, args.robot_known_hosts,
                                            args.robot_key_file, loopback=ipaddress.IPv4Address(args.host).is_loopback)
         self.cookie = ROBOT_COOKIE if self.robots else COOKIE
@@ -240,8 +248,12 @@ class SharedService:
                 await run_in_threadpool(app.jobs.shutdown)
 
     def make_queue(self, app, source, profile=None):
+        def download_options(reader, day, selected):
+            return app.raw_download_options(reader, app.store, app.robot_endpoint(), None, day, selected)
+
         return RawQueue(app.store, source, max_job_mib=self.args.max_job_mib,
-                        retention_days=self.args.retention_days, max_jobs=self.args.max_jobs, profile=profile)
+                        retention_days=self.args.retention_days, max_jobs=self.args.max_jobs,
+                        profile=profile, download_options=download_options if profile else None)
 
     def add_robot_context(self, key):
         home = self.args.data_dir / 'robots' / key if key else self.args.data_dir / 'unconfigured'
@@ -262,7 +274,7 @@ class SharedService:
                 if path.endswith('/save') and ((self.raw and self.raw.busy()) or self.app.jobs.busy()):
                     raise ValueError('请等原始文件打包或读图结束后再切换机器人')
                 key, binding = self.robots.candidate(payload)
-            self.robots.test(binding)
+            self.robots.test(binding, focus_day or date.today().isoformat())
             if path.endswith('/test'):
                 return {'ok':True}
             with self.mode_lock:
@@ -312,6 +324,8 @@ class SharedService:
                     try:
                         info = reader.refresh(day, manual=True)
                         status = {'ok':info['ok'], 'count':info.get('found', 0)}
+                        if not info['ok'] and self.robots:
+                            status['message'] = '请由操作员测试机器人连接并核对读取权限'
                     except Exception:
                         LOG.exception('Shared source sync failed')
                         status = {'ok':False,'count':0}
@@ -360,6 +374,7 @@ class SharedService:
                 if self.robots:
                     connection = self.robots.public()
                     result.update(user=user,server_robot=True,connection=connection,profile=self.robots.active,
+                                  can_manage_robot=user in self.robot_operators,
                                   robot=f'机器人 {connection["host"]}:{connection["port"]}' if connection['selected'] else '未配置机器人 SSH 连接',
                                   sync=self.sync_status.get(result['day']))
                 else:
@@ -370,6 +385,8 @@ class SharedService:
 
     def write(self, path, query, body, user):
         if path in CONNECTION_WRITE:
+            if user not in self.robot_operators:
+                raise RobotOperatorRequired('只有指定的机器人操作员可以配置或切换机器人')
             return self.connection_request(path,query,body)
         with self.mode_lock:
             self.require_profile(query)
@@ -481,6 +498,8 @@ class SharedService:
             return JSONResponse(result)
         except (RecordConflict, SourceChanged) as error:
             return error_response(str(error), 409)
+        except RobotOperatorRequired as error:
+            return error_response(str(error), 403)
         except FileNotFoundError:
             return error_response('未找到资源', 404)
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
@@ -520,7 +539,8 @@ def parser():
     source.add_argument('--replay-root', type=Path)
     source.add_argument('--robot-targets', type=Path, help='每行一个已获准的私网 IPv4:端口')
     serve.add_argument('--robot-known-hosts', type=Path, help='预先核对的机器人 SSH 主机密钥文件')
-    serve.add_argument('--robot-key-file', type=Path, help='服务用户的只读 SFTP 专用私钥（可选）')
+    serve.add_argument('--robot-operator', action='append', default=[], help='有权配置和切换机器人的网页登录账号，可重复指定')
+    serve.add_argument('--robot-key-file', type=Path, help='服务用户的机器人专用 SSH 私钥（可选）')
     serve.add_argument('--accounts', type=Path, required=True)
     serve.add_argument('--day', action='append', help='服务器同步日期；可重复，默认仅今天')
     serve.add_argument('--sync-seconds', type=int, default=3, choices=range(1, 61), metavar='1–60')

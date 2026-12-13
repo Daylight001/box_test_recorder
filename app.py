@@ -13,6 +13,8 @@ import re
 import secrets
 import threading
 import webbrowser
+
+import paramiko
 from dataclasses import dataclass
 from datetime import date
 from functools import lru_cache
@@ -24,6 +26,7 @@ from connections import ConnectionSettings, Endpoint
 from model import (DIRECTIONS, FAILURE_REASONS, FILTERS, ISSUES, MODES, OUTCOMES, PICK_METHODS, PLACE_METHODS,
                    RecordConflict, Store, candidates, capture_time, day_string, filtered, is_error, metrics, now, route_label, summaries)
 from reports import BASE_MIME, build_export
+import palletflow
 from delivery import MAX_UPLOAD, Deliveries, delivery_evidence, package, selection
 from robot_data import Jobs, LocalSource, RecordSync, download, fetch_photos, robot, robot_snapshot, save_image, photo_color_hint
 
@@ -180,6 +183,31 @@ class Application:
     def source(self, endpoint, password):
         return contextlib.nullcontext(self.replay) if self.replay else robot(password, endpoint)
 
+    def robot_endpoint(self):
+        return self.connection.endpoint
+
+    def open_snapshot(self, endpoint, password):
+        return robot_snapshot(password, endpoint)
+
+    def raw_download_options(self, source, store, endpoint, password, day, selected):
+        if self.replay or endpoint.data_format != 'palletflow':
+            return {}
+        if selected is not None and not any(row['source'] for row in selected):
+            return {}
+        try:
+            with self.open_snapshot(endpoint, password) as feed:
+                paths = palletflow.associations(feed.snapshot(day), store.source_aliases(day))
+        except (OSError, ValueError, EOFError, paramiko.SSHException):
+            if selected is not None:
+                raise
+            paths = {}
+        options = {'evidence_paths': paths}
+        if selected is None:
+            options['whole_paths'] = palletflow.day_paths(source, day)
+            if not options['whole_paths']:
+                raise ValueError('该日期没有可下载的视觉感知归档目录')
+        return options
+
     def get(self, path, query):
         if path == '/api/health':
             return {'service':'box-test-recorder','replay':bool(self.replay)}
@@ -228,16 +256,26 @@ class Application:
         if path == '/api/download-catalog':
             day = day_string(payload['day'])
             with self.connection_lock:
-                store, endpoint, password = self.store, self.connection.endpoint, self.connection.password
+                store, endpoint, password = self.store, self.robot_endpoint(), self.connection.password
             if not self.replay and password is None:
                 raise ValueError('请先在右上角设置机器人连接')
             rows = store.rows(day)
+            is_palletflow = not self.replay and endpoint.data_format == 'palletflow'
+            perception = []
             try:
                 with self.source(endpoint,password) as source:
-                    dates, records = remote_rows(source,day,rows)
+                    if is_palletflow:
+                        dates = palletflow.dates(source)
+                        perception = [{'stage': parts[0], 'folder': parts[-1], 'path': '/'.join(parts)}
+                                      for parts in palletflow.day_paths(source, day)]
+                        records = [{**{key: row[key] for key in ('source', 'occurred', 'pick_slot', 'place_slot',
+                                                                'seq', 'task_number', 'outcome')}, 'error':is_error(row)}
+                                   for row in reversed(rows) if row['source']]
+                    else:
+                        dates, records = remote_rows(source,day,rows)
             except (OSError, EOFError) as error:
                 raise ValueError(f'读取机器人目录失败：{error}') from error
-            return {'dates':dates,'records':records,'profile':endpoint.key,'day':day,
+            return {'dates':dates,'records':records,'profile':endpoint.key,'day':day,'palletflow':is_palletflow,'perception':perception,
                     'unlinked_times':{outcome:[row['occurred'][11:16] for row in filtered(rows,{'mode':outcome}) if not row['source']]
                                       for outcome in ('放置失败','执行异常')},
                     'waiting':sum(r['outcome']=='待确认' for r in rows)}
@@ -315,6 +353,8 @@ class Application:
             raise ValueError('机器人连接已切换，请刷新页面后再操作')
         if path == '/api/lower-color':
             return self.store.preview_lower(day,payload)
+        if path == '/api/method-hints':
+            return self.store.preview_methods(day, payload)
         if path == '/api/period':
             self.store.add_phase(day,payload)
             return {'saved':True}
@@ -328,7 +368,7 @@ class Application:
             row = self.get(f"/api/record/{int(payload['id'])}",{'day':day})['record']
             if not row['source']:
                 raise ValueError('该记录尚未关联机器人目录')
-            store, endpoint, password = self.store, self.connection.endpoint, self.connection.password
+            store, endpoint, password = self.store, self.robot_endpoint(), self.connection.password
             return self.jobs.submit('读取机器人照片',lambda p:self.fetch(store,endpoint,password,row,p),
                                     {'day':day,'record':row['id'],'profile':endpoint.key, **({'owner': actor} if actor else {})})
         if path == '/api/download':
@@ -426,7 +466,14 @@ class Application:
     def fetch(self, store, endpoint, password, row, progress):
         progress(stage='读取头摄彩色照片')
         with self.source(endpoint,password) as source:
-            count = fetch_photos(source,store,row)
+            if not self.replay and endpoint.data_format == 'palletflow':
+                with self.open_snapshot(endpoint, password) as feed:
+                    paths = palletflow.associations(feed.snapshot(row['day']), store.source_aliases(row['day'])).get(row['source'], ())
+                if not paths:
+                    return {'stage':'未关联感知目录','message':'此作业没有可确认关联的感知目录，请查看全天原始数据'}
+                count = palletflow.photos(source,store,row,paths)
+            else:
+                count = fetch_photos(source,store,row)
         return {'stage':'照片读取完成','message':f'找到 {count} 张可读照片' if count else '此记录没有可读的头摄照片'}
 
     def fetch_raw(self, store, endpoint, password, day, destination, selected, rows, query, progress):
@@ -436,8 +483,9 @@ class Application:
                             namespace=endpoint.key if endpoint.key != Endpoint().key else '')
         reader = self.source(endpoint,password) if self.replay else robot(password,endpoint,parallel=True)
         with reader as source:
+            options = self.raw_download_options(source, store, endpoint, password, day, selected)
             return download(source,store,day,destination,selected,rows,query,progress,
-                            namespace=endpoint.key if endpoint.key != Endpoint().key else '')
+                            namespace=endpoint.key if endpoint.key != Endpoint().key else '', **options)
 
 
 class Handler(BaseHTTPRequestHandler):
