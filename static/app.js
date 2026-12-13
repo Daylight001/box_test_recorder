@@ -271,10 +271,15 @@ function fillEditor(payload={}) {
   for (const key of ['pick_slot','place_slot','description','notes']) fields(key).value = row?.[key] || '';
   methodRequest++;
   methodHints = {};
-  for (const [key, defaults] of [['pick_method',opt.picks],['place_method',opt.places]]) {
+  for (const [side, defaults] of [['pick',opt.picks],['place',opt.places]]) {
+    const key = `${side}_method`;
+    const select = fields(key);
+    const logged = row?.[`robot_${key}`];
     const saved = row?.edited ? row[key] : '';
     const choices = [...new Set([...defaults,...state.methods[key],phase[key],row?.[key]].filter(Boolean))];
-    selectOptions(fields(key),[['__auto__','自动推荐'], ...choices], '未填写', saved || (row?.edited ? '' : '__auto__'));
+    delete select.dataset.userSelected;
+    selectOptions(select,[['__auto__','自动推荐'], ...choices], '未填写', saved || (row?.edited ? '' : '__auto__'));
+    if (logged) methodHints[side] = {method:logged, source:'log'};
   }
   renderMethodHints();
   $('edit-title').textContent = row ? `编辑第 ${row.seq} 条记录` : '手工新增测试';
@@ -335,18 +340,27 @@ function renderMethodHints() {
     const select = fields(key);
     const automatic = select.querySelector('[value="__auto__"]');
     const hint = methodHints[side] || {};
+    const logged = hint.source==='log' && hint.method;
+    if (logged && (select.value==='__auto__' || (!select.value && !select.dataset.userSelected))) {
+      select.value = logged;
+    }
+    automatic.hidden = Boolean(logged);
     automatic.textContent = hint.method ? `自动推荐（${hint.method}）` : hint.reason ? '暂无推荐' : '自动推荐';
-    const source = hint.source==='log' ? '来自机器人日志' : `按格位推断 · ${hint.reason}`;
     const fallback = phase?.[key] ? `阶段默认供参考为「${phase[key]}」。` : '';
-    $(`${side}-method-note`).textContent = hint.method
-      ? `${select.value==='__auto__' ? '' : `建议「${hint.method}」 · `}${source}`
-      : hint.reason ? `${hint.reason}，可手动选择。${fallback}` : '正在读取推荐…';
+    let note = hint.reason ? `${hint.reason}，可手动选择。${fallback}` : '正在读取推荐…';
+    if (logged) {
+      note = select.value===logged ? '来自机器人日志' : `机器人日志：${logged}`;
+    } else if (hint.method) {
+      const suggestion = select.value==='__auto__' ? '' : `建议「${hint.method}」 · `;
+      note = `${suggestion}按格位推断 · ${hint.reason}`;
+    }
+    $(`${side}-method-note`).textContent = note;
   }
 }
 
 async function refreshMethodHints() {
   const ticket = ++methodRequest;
-  methodHints = {};
+  methodHints = Object.fromEntries(Object.entries(methodHints).filter(([, hint])=>hint.source==='log'));
   renderMethodHints();
   const values = {day:day(), profile:state.profile, id:current};
   for (const key of ['pick_slot','place_slot','occurred','phase_id']) values[key] = fields(key).value.trim();
@@ -354,10 +368,12 @@ async function refreshMethodHints() {
     const hints = values.occurred && values.phase_id ? await api('/api/method-hints',values) : {};
     if (ticket!==methodRequest || !editDialog.open || state.profile!==values.profile) return;
     const unavailable = {reason: '请先核对记录时间和测试阶段'};
-    methodHints = {pick: hints.pick || unavailable, place: hints.place || unavailable};
+    methodHints = {pick: hints.pick || methodHints.pick || unavailable,
+                   place: hints.place || methodHints.place || unavailable};
   } catch (error) {
     if (ticket!==methodRequest || !editDialog.open || state.profile!==values.profile) return;
-    methodHints = {pick:{reason:'读取建议失败'},place:{reason:'读取建议失败'}};
+    const unavailable = {reason:'读取建议失败'};
+    methodHints = {pick: methodHints.pick || unavailable, place: methodHints.place || unavailable};
   }
   renderMethodHints();
 }
@@ -1237,7 +1253,10 @@ fields('phase_id').onchange = fields('place_slot').onchange = fields('occurred')
   void refreshMethodHints();
 };
 fields('pick_slot').onchange = refreshMethodHints;
-fields('pick_method').onchange = fields('place_method').onchange = renderMethodHints;
+fields('pick_method').onchange = fields('place_method').onchange = event=>{
+  event.currentTarget.dataset.userSelected = 'true';
+  renderMethodHints();
+};
 fields('lower_color').onchange = updateLowerReview;
 $('quick-results').onclick = event=>{
   const status=event.target.closest('[data-outcome]')?.dataset.outcome;
