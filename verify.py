@@ -9,6 +9,7 @@ from unittest.mock import patch
 import zipfile
 from pathlib import Path
 from contextlib import nullcontext
+from datetime import datetime, timezone
 from threading import Barrier, Event
 from time import monotonic, sleep
 
@@ -751,6 +752,28 @@ class Verification(unittest.TestCase):
         self.assertEqual(metrics(self.store.rows(DAY))['调试执行异常'], 2)
         self.store.save({**legacy, 'record_usage':'formal'}, legacy_id)
         self.assertEqual(metrics(self.store.rows(DAY))['执行异常'], 2)
+
+    def test_materials_zip_filename_includes_precise_export_time(self):
+        app = Application(self.root / 'export-test', None)
+        app.store.save(self.form('10:00:00', '05'))
+        query = {'day':DAY, 'parts':'xlsx,csv,pdf,photos,portable'}
+        stamps = iter(datetime(2026, 12, 12, 16, 5, 12, fraction, tzinfo=timezone.utc)
+                      for fraction in (123456, 123457, 123458))
+        with patch('app.datetime') as clock:
+            clock.now.side_effect = lambda tz: next(stamps).astimezone(tz)
+            first = app.read('/export/materials', query, app.csrf)
+            second = app.read('/export/materials', query, app.csrf)
+            multi_day = app.read('/export/materials', {**query, 'end':'2026-11-20'}, app.csrf)
+            csv_export = app.read('/export/materials', {**query, 'parts':'csv'}, app.csrf)
+            self.assertEqual(clock.now.call_count, 3)
+        prefix = f'搬箱测试_{DAY}_导出_2026-12-13_00-05-12-'
+        self.assertEqual(first.filename, prefix + '123456.zip')
+        self.assertEqual(second.filename, prefix + '123457.zip')
+        self.assertEqual(multi_day.filename, f'搬箱测试_{DAY} 至 2026-11-20_导出_2026-12-13_00-05-12-123458.zip')
+        self.assertEqual(csv_export.filename, f'搬箱测试_{DAY}.csv')
+        with zipfile.ZipFile(io.BytesIO(first.data)) as archive:
+            self.assertIn(MANIFEST, archive.namelist())
+            self.assertIn('测试报告.pdf', archive.namelist())
 
     def test_materials_multi_day_round_trip_conflicts_and_late_photos(self):
         next_day = '2026-11-20'

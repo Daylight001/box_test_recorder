@@ -16,7 +16,7 @@ import webbrowser
 
 import paramiko
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -433,7 +433,11 @@ class Application:
             source = query.get('dataset')
             store = self.deliveries.store(source) if source else self.store
             ext, scope, data = package(store, query, source)
-            return Content(data, BASE_MIME[ext], f'搬箱测试_{scope}.{ext}')
+            name = f'搬箱测试_{scope}'
+            if ext == 'zip':
+                exported = datetime.now(timezone(timedelta(hours=8)))
+                name += f'_导出_{exported:%Y-%m-%d_%H-%M-%S-%f}'
+            return Content(data, BASE_MIME[ext], f'{name}.{ext}')
         if path.startswith('/export/'):
             format_ = path.rsplit('/', 1)[-1]
             if format_ not in BASE_MIME:
