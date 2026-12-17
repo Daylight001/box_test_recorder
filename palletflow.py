@@ -77,23 +77,37 @@ def associations(documents, aliases=None):
 
 def photos(source, store, row, paths):
     counts = {'pick': 0, 'place': 0}
-    for base in paths:
-        kind = PHASES.get(base[0])
-        if kind is None or len(base) != 3 or counts[kind] >= 2:
-            continue
-        try:
-            if not all(stat.S_ISDIR(source.attr(path).mode) for path in (base[:1], base[:2], base, (*base, 'raw'))):
+    label = {'pick': '抓取照片', 'place': '放置感知照片'}
+    fallback_phases = {'grasp-selection': 'pick', 'place-selection': 'place'}
+    # Decide fallback independently for each action, after trying every primary directory.
+    for phases, fallback in ((PHASES, False), (fallback_phases, True)):
+        eligible = {phase for phase, kind in phases.items() if not fallback or not counts[kind]}
+        for base in paths:
+            if len(base) != 3 or base[0] not in eligible:
                 continue
-            frames = source.list((*base, 'raw'))
-            for entry in sorted(frames, key=lambda item: item.name):
+            kind = phases[base[0]]
+            if counts[kind] >= 2:
+                continue
+            directory = base if fallback else (*base, 'raw')
+            try:
+                if not all(stat.S_ISDIR(source.attr(directory[:depth]).mode)
+                           for depth in range(1, len(directory) + 1)):
+                    continue
+                if fallback:
+                    names = ['head-0.jpg']
+                else:
+                    names = sorted(entry.name for entry in source.list(directory)
+                                   if stat.S_ISREG(entry.mode) and entry.name.endswith('_color_head.jpg'))
+            except (OSError, ValueError):
+                continue
+            for name in names:
                 if counts[kind] >= 2:
                     break
-                if not stat.S_ISREG(entry.mode) or not entry.name.endswith('_color_head.jpg'):
+                parts = (*directory, name)
+                try:
+                    content = read_limited(source, parts, 10_000_000)
+                    save_image(store, row['id'], content, label[kind], kind, '/'.join(parts))
+                except (OSError, ValueError):
                     continue
-                parts = (*base, 'raw', entry.name)
-                content = read_limited(source, parts, 10_000_000)
-                save_image(store, row['id'], content, '抓取照片' if kind == 'pick' else '放置感知照片', kind, '/'.join(parts))
                 counts[kind] += 1
-        except (OSError, ValueError):
-            continue
     return sum(counts.values())

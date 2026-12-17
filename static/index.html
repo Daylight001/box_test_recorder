@@ -220,7 +220,7 @@
     <label>SSH 端口<input name="port" type="number" min="1" max="65535" required></label>
     <label>SSH 账号<input name="user" required spellcheck="false"></label>
     <label>SSH 密码<input name="password" type="password" autocomplete="new-password"></label>
-    <label class="wide-field">数据格式<select name="data_format"><option value="legacy">旧版执行记录（220）</option><option value="palletflow">PalletFlow 作业与感知记录（243）</option></select><small>根据机器人写入格式选择。PalletFlow 使用 SSH 读取作业，SFTP 读取照片和文件。</small></label>
+    <label class="wide-field">数据格式<select name="data_format"><option value="legacy">旧版执行记录（220）</option><option value="palletflow">PalletFlow 作业与感知记录（243、67）</option></select><small>根据机器人写入格式选择。PalletFlow 使用 SSH 读取作业，SFTP 读取照片和文件。</small></label>
     <label class="wide-field" data-local-only>扫描方式<select name="scan_mode"><option value="ssh">SSH 扫描（默认）</option><option value="sftp">SFTP 扫描（直接读取文件）</option></select></label>
     <label class="wide-field"><span class="directory-tip"><span id="execution-root-label" tabindex="0" aria-describedby="execution-root-tip">执行记录父目录</span><span id="execution-root-tip" class="outcome-tip" role="tooltip">机器人上存放各天测试记录的总目录</span></span><input name="root" required spellcheck="false" aria-labelledby="execution-root-label" aria-describedby="execution-root-tip"><small>填包含日期子目录的目录。照片和原始记录从这里读取。</small></label>
   </div>

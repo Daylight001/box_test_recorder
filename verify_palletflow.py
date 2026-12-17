@@ -25,6 +25,31 @@ WRIST_IBVS = ('wrist_ibvs', '20261205-090120-654321')
 
 
 class PalletFlowTests(unittest.TestCase):
+    def test_photos_fall_back_per_action_to_linked_selection_frames(self):
+        with TemporaryDirectory() as folder:
+            base = Path(folder)
+            (base / 'source').mkdir()
+            source = LocalSource(base / 'source')
+            store = Store(base / 'store')
+            rid = store.save({'day': DAY, 'occurred': DAY + 'T09:00:00', 'outcome': '待确认'})
+            files = ((*GRASP, 'raw', 'preferred_color_head.jpg'), (*GRASP_SEL, 'head-0.jpg'),
+                     (*PLACE_SEL, 'head-0.jpg'), (*PLACE_VER, 'head-0.jpg'))
+            for parts in files:
+                file = source.root.joinpath(*parts)
+                file.parent.mkdir(parents=True, exist_ok=True)
+                Image.new('RGB', (16, 16)).save(file)
+            raw_place = source.root.joinpath(*PLACE, 'raw')
+            raw_place.mkdir(parents=True)
+            (raw_place / 'broken_color_head.jpg').write_bytes(b'invalid image')
+            self.assertEqual(photos(source, store, {'id': rid}, (GRASP_SEL, GRASP, PLACE)), 1)
+            paths = (GRASP_SEL, GRASP, PLACE, PLACE_SEL)
+            self.assertEqual(photos(source, store, {'id': rid}, paths), 2)
+            self.assertEqual(photos(source, store, {'id': rid}, paths), 2)
+            evidence = store.rows(DAY)[0]['evidence']
+            self.assertEqual({(photo['kind'], photo['remote_key']) for photo in evidence},
+                             {('pick', '/'.join(files[0])), ('place', '/'.join(files[2]))})
+            self.assertEqual(len(evidence), 2)
+
     def test_legacy_identity_and_new_format(self):
         from dataclasses import asdict
         legacy = Endpoint()
@@ -188,7 +213,7 @@ class PalletFlowTests(unittest.TestCase):
             docs = merge_station({}, {recording_id: station})
             self.assertEqual(store.ingest(DAY, [source_record(DAY, k, v) for k, v in docs.items()])['added'], 1)
             records = store.rows(DAY)
-            # photos() should safely ignore non-perc-* archive dirs without raising
+            # Archives without the supported head-camera files are skipped.
             self.assertEqual(photos(source, store, records[0], tuple(expected_linked)), 0)
 
             # Single-record download gets all 6 linked archive dirs
