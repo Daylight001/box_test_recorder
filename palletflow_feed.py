@@ -23,6 +23,16 @@ ARCHIVE_PHASES = {
     'wrist_ibvs': 'place',
 }
 TWO_LEVEL_PHASES = frozenset({'wrist_ibvs'})
+DATA_TYPE_LABELS = {
+    'perc-grasp': '抓取感知',
+    'grasp-selection': '抓取选框',
+    'hold-verification': '持箱复核',
+    'perc-place': '放置感知',
+    'place-selection': '放置选框',
+    'place-verification': '放箱复核',
+    'wrist_capture': '手腕快拍',
+    'wrist_ibvs': '手腕微调',
+}
 ATTEMPT = re.compile(r'\d{2}-\d{2}-\d{2}-\d{6}_[1-9]\d*-[1-9]\d*-[1-9]\d*')
 WRIST_CAPTURE_ATTEMPT = re.compile(r'\d{6}_\d{3}_[1-9]\d*-[1-9]\d*-[1-9]\d*')
 WRIST_IBVS_ATTEMPT = re.compile(r'(\d{8})-\d{6}-\d{6}')
@@ -129,6 +139,13 @@ def station_method(kind, event):
     return ''
 
 
+def event_message(event):
+    result = event.get('result') if isinstance(event.get('result'), dict) else {}
+    values = [event.get('error'), result.get('message')]
+    if not any(values) and event.get('status') not in ('success', 'completed'):
+        values.append(event.get('message'))
+    return '；'.join(dict.fromkeys(str(value).strip() for value in values if value))[:4000]
+
 def station_document(raw, recording_id, root):
     headers, actions, paths = [], {}, set()
     methods = defaultdict(set)
@@ -159,7 +176,8 @@ def station_document(raw, recording_id, root):
             success = event.get('success')
             if success is False or (success is True and not event.get('stage') and event.get('executed_steps')):
                 actions[kind] = {'status':'成功' if success else '失败',
-                                 'result':{'code':event.get('code'), 'message':str(event.get('message') or '')[:2000]}}
+                                 'result':{'code':event.get('code') or event.get('error_code'),
+                                           'message':event_message(event)}}
             elif success is True and event.get('stage') and actions.get(kind, {}).get('status') != '成功':
                 actions[kind] = {'status':'部分执行'}
     if not headers:
@@ -290,6 +308,28 @@ def snapshot(db, day, root):
     return rows
 
 
+def merge_action(existing, incoming):
+    merged = dict(existing)
+    if existing.get('status') in ('未执行', '未知', '未记录') and incoming.get('status') in ('成功', '失败', '部分执行'):
+        merged.update(incoming)
+    elif incoming.get('method'):
+        merged['method'] = incoming['method']
+    old_result = existing.get('result') if isinstance(existing.get('result'), dict) else {}
+    new_result = incoming.get('result') if isinstance(incoming.get('result'), dict) else {}
+    messages = [str(value).strip() for value in (old_result.get('message'), new_result.get('message')) if value]
+    merged_result = {**old_result, **new_result}
+    if messages:
+        unique = []
+        for message in sorted(set(messages), key=len, reverse=True):
+            if not any(message in kept or kept in message for kept in unique):
+                unique.append(message)
+        merged_result['message'] = '；'.join(reversed(unique))[:4000]
+    if old_result.get('code') and not new_result.get('code'):
+        merged_result['code'] = old_result['code']
+    merged['result'] = merged_result
+    return merged
+
+
 def merge_station(rows, logs):
     by_recording = defaultdict(list)
     for doc in rows.values():
@@ -312,9 +352,7 @@ def merge_station(rows, logs):
                 slot = f'{kind}_slot'
                 if not doc['task'][slot]:
                     doc['task'][slot] = task[slot]
-                if (doc[kind]['status'] in ('未执行', '未知') and station[kind]['status'] in ('成功', '失败', '部分执行')):
-                    doc[kind] = dict(station[kind])
-                doc[kind]['method'] = station[kind].get('method', '')
+                doc[kind] = merge_action(doc[kind], station[kind])
     owners = Counter(tuple(path) for doc in rows.values() for path in doc['paths'])
     for doc in rows.values():
         doc['paths'] = [path for path in doc['paths'] if owners[tuple(path)] == 1]

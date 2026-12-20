@@ -94,29 +94,45 @@ def package(store, query, source=None):
     evidence = delivery_evidence(rows, query) if 'photos' in parts or 'pdf' in parts else []
     photo_ids = {photo['id'] for _, photo in evidence}
     if 'portable' in parts and 'photos' in parts:
-        photos = [store.images/photo['file'] for _,photo in evidence]
+        photos = [store.images/photo['file'] for _, photo in evidence]
         total_bytes = sum(path.stat().st_size for path in photos if path.is_file())
         if total_bytes > MAX_UNPACKED:
             raise ValueError('交接照片过多，请缩短日期范围或减少照片')
-    if len(parts) == 1 and parts <= BASE_MIME.keys():
+
+    if len(days) == 1 and len(parts) == 1 and parts <= BASE_MIME.keys():
         ext = next(iter(parts))
         return ext, scope, build_export(ext, store, scope, rows, filters, photo_ids)
+
     out = io.BytesIO()
     by_row = {}
+    photo_rows_by_day = {day: [] for day in days}
     with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
-        for ext, name in (('xlsx','测试记录.xlsx'), ('csv','测试明细.csv'), ('pdf','测试报告.pdf')):
-            if ext in parts:
-                archive.writestr(name, build_export(ext, store, scope, rows, filters, photo_ids))
-        photo_rows = []
+        if len(days) == 1:
+            for ext, name in (('xlsx','测试记录.xlsx'), ('csv','测试明细.csv'), ('pdf','测试报告.pdf')):
+                if ext in parts:
+                    archive.writestr(name, build_export(ext, store, scope, rows, filters, photo_ids))
+        else:
+            for ext, name in (('xlsx','测试记录.xlsx'), ('csv','测试明细.csv'), ('pdf','测试报告.pdf')):
+                if ext in parts:
+                    archive.writestr(f'汇总/{name}', build_export(ext, store, scope, rows, filters, photo_ids))
+            for day in days:
+                day_rows = [row for row in rows if row['day'] == day]
+                day_evidence = [(row, photo) for row, photo in evidence if row['day'] == day]
+                day_ids = {photo['id'] for _, photo in day_evidence}
+                day_scope = day
+                for ext, name in (('xlsx','测试记录.xlsx'), ('csv','测试明细.csv'), ('pdf','测试报告.pdf')):
+                    if ext in parts:
+                        archive.writestr(f'{day}/{name}', build_export(ext, store, day_scope, day_rows, filters, day_ids))
+
         if 'photos' in parts:
             ordinals = Counter()
             for row, photo in evidence:
                 path = store.images / photo['file']
-                metadata = (row['day'],row['seq'],row['task_number'],row['occurred'][:19].replace('T',' '),
-                            row['pick_slot'].replace('-', '\u2011'),row['place_slot'].replace('-', '\u2011'),
-                            PHOTO_TYPES.get(photo['kind'], '其他'),photo['label'])
+                metadata = (row['day'], row['seq'], row['task_number'], row['occurred'][:19].replace('T',' '),
+                            row['pick_slot'].replace('-', '‑'), row['place_slot'].replace('-', '‑'),
+                            PHOTO_TYPES.get(photo['kind'], '其他'), photo['label'])
                 if not path.is_file():
-                    photo_rows.append((*metadata,'','本机照片缺失'))
+                    photo_rows_by_day[row['day']].append((*metadata, '', '本机照片缺失'))
                     continue
                 data = path.read_bytes()
                 ext = path.suffix.lower().lstrip('.')
@@ -126,17 +142,28 @@ def package(store, query, source=None):
                 prefix = photo_prefix(row['day'], row['seq'], row['task_number'], row['occurred'], photo['kind'])
                 key = prefix.casefold()
                 ordinals[key] += 1
-                name = f'{prefix}{ordinals[key]:02d}.{ext}'
-                archive.writestr(name,data)
-                photo_rows.append((*metadata,name,'已收录'))
-                by_row.setdefault(row['id'], []).append(dict(path=name, sha256=digest, label=photo['label'], kind=photo['kind'],
+                filename = f'{prefix}{ordinals[key]:02d}.{ext}'
+                if len(days) > 1:
+                    marker = f'图片/{row["day"]}/'
+                    relative = prefix[len(marker):] if prefix.startswith(marker) else Path(prefix).name
+                    filename = f'{row["day"]}/图片/{relative}{ordinals[key]:02d}.{ext}'
+                archive.writestr(filename, data)
+                photo_rows_by_day[row['day']].append((*metadata, filename, '已收录'))
+                by_row.setdefault(row['id'], []).append(dict(path=filename, sha256=digest, label=photo['label'], kind=photo['kind'],
                                                            export_selected=bool(photo['export_selected'])))
-            archive.writestr('图片清单.csv', csv_data(('日期','序号','任务序号','记录时间','取箱格位（行-列-层）','放箱格位（行-列-层）',
-                                                           '照片类型','说明','包内路径','状态'),photo_rows))
+            headers = ('日期','序号','任务序号','记录时间','取箱格位（行-列-层）','放箱格位（行-列-层）','照片类型','说明','包内路径','状态')
+            if len(days) == 1:
+                archive.writestr('图片清单.csv', csv_data(headers, photo_rows_by_day[days[0]]))
+            else:
+                all_photo_rows = [item for day in days for item in photo_rows_by_day[day]]
+                archive.writestr('汇总/图片清单.csv', csv_data(headers, all_photo_rows))
+                for day in days:
+                    archive.writestr(f'{day}/图片清单.csv', csv_data(headers, photo_rows_by_day[day]))
+
         if 'portable' in parts:
             label = query.get('label','').strip() or '测试台账'
             with store.connect() as conn:
-                phases = {p['id']:dict(p) for p in conn.execute('SELECT * FROM phases WHERE day BETWEEN ? AND ?', (days[0],days[-1]))}
+                phases = {p['id']:dict(p) for p in conn.execute('SELECT * FROM phases WHERE day BETWEEN ? AND ?', (days[0], days[-1]))}
             records = []
             for row in rows:
                 ref = refs.get(row['id'])
@@ -144,14 +171,11 @@ def package(store, query, source=None):
                 phase = {k:phases[row['phase_id']][k] for k in PHASE}
                 records.append(dict(id=ref['external_id'] if ref else row['id'], seq=ref['original_seq'] if ref else row['seq'],
                                     day=row['day'], fields=fields, phase=phase, photos=by_row.get(row['id'],[])))
-            archive.writestr(MANIFEST,encoded(dict(format='box-test-delivery',version=2,
+            archive.writestr(MANIFEST, encoded(dict(format='box-test-delivery', version=2,
                                                   origin=source or origin(store), label=label[:100], records=records)))
-            if len(records)>10000 or len(archive.infolist())>12000 or sum(item.file_size for item in archive.infolist()) > MAX_UNPACKED:
-                raise ValueError('交接包解压后太大，请缩短日期范围或减少照片')
     if 'portable' in parts and out.tell() > MAX_UPLOAD:
         raise ValueError('交接包超过 64 MiB，请缩短日期范围或减少照片')
     return 'zip', scope, out.getvalue()
-
 
 def text(value, limit):
     if not isinstance(value,str) or len(value)>limit or '\x00' in value:
@@ -219,7 +243,10 @@ def parse(body):
                         valid_path = LEGACY_PICTURE.fullmatch(path) and digest == Path(path).stem.rsplit('_',1)[-1]
                     else:
                         prefix = photo_prefix(day, seq, fields['task_number'], fields['occurred'], photo['kind'])
-                        valid_path = path.startswith(prefix) and PHOTO_SUFFIX.fullmatch(path[len(prefix):])
+                        relative_prefix = prefix.removeprefix(f'图片/{day}/')
+                        dated_prefix = f'{day}/图片/{relative_prefix}'
+                        suffix = path[len(dated_prefix):] if path.startswith(dated_prefix) else path[len(prefix):]
+                        valid_path = (path.startswith(prefix) or path.startswith(dated_prefix)) and PHOTO_SUFFIX.fullmatch(suffix)
                     if path not in names or not valid_path or not DIGEST.fullmatch(digest):
                         raise ValueError('照片路径或校验码无效')
                     if path in blobs:

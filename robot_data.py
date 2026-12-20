@@ -755,6 +755,10 @@ def transfer(source, parts, entry, target, work, journal, progress, transferred)
 def archive_name(day, rows, query, namespace='', *, legacy_label=False):
     day = f'{day}_{namespace[:12]}' if namespace else day
     if rows is None:
+        types = query.get('data_types')
+        if types:
+            suffix = hashlib.sha256(json.dumps(types, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()[:10]
+            return f'execution_records_{day}_自选类型_{suffix}'
         return f'execution_records_{day}_全部'
     identity = json.dumps({'filters': query, 'selection': sorted((r['id'], r['source'] or '') for r in rows)},
                           ensure_ascii=False, sort_keys=True)
@@ -767,7 +771,7 @@ def archive_name(day, rows, query, namespace='', *, legacy_label=False):
     return f'execution_records_{day}_{label or "筛选"}_{suffix}'
 
 
-def download(source, store, day, target_parent, rows, all_rows, query, progress, namespace='', *, include_all_field_photos=False, evidence_paths=None, whole_paths=None):
+def download(source, store, day, target_parent, rows, all_rows, query, progress, namespace='', *, include_all_field_photos=False, evidence_paths=None, whole_paths=None, data_types=None):
     day_string(day)
     parent = Path(target_parent).expanduser()
     if not parent.is_absolute():
@@ -789,8 +793,9 @@ def download(source, store, day, target_parent, rows, all_rows, query, progress,
     progress(stage='计算文件数和大小', path=display_path(root), found=0)
     if evidence_paths is not None:
         selected = all_rows if rows is None else rows
-        targets = (whole_paths if rows is None else
-                   sorted({path for row in selected for path in evidence_paths.get(row['source'], ())}))
+        accepts = lambda path: data_types is None or bool(path) and path[0] in data_types
+        targets = ([path for path in whole_paths if accepts(path)] if rows is None else
+                   sorted({path for row in selected for path in evidence_paths.get(row['source'], ()) if accepts(path)}))
         for path in targets:
             try:
                 if any(not stat.S_ISDIR(source.attr(path[:end]).mode) for end in range(1, len(path)+1)):
@@ -922,13 +927,14 @@ def download(source, store, day, target_parent, rows, all_rows, query, progress,
             if source_name:
                 linked.add(source_name)
         else:
-            paths = ['/'.join(path) for path in evidence_paths.get(source_name, ())]
-            linked.update(paths)
-            source_path = '；'.join(paths)
+            all_paths = list(evidence_paths.get(source_name, ()))
+            paths = [path for path in all_paths if data_types is None or path and path[0] in data_types]
+            linked.update('/'.join(path) for path in paths)
+            source_path = '；'.join('/'.join(path) for path in paths)
             if source_name:
-                status = ('未关联感知目录' if not paths else '已保存' if all(
-                    path in known and not set(known[path]) - {'已下载', '已校验，跳过'} for path in paths)
-                    else '有未完成项')
+                status = ('无所选类型' if all_paths and not paths else '未关联感知目录' if not all_paths
+                          else '已保存' if all('/'.join(path) in known and not set(known['/'.join(path)]) - {'已下载', '已校验，跳过'} for path in paths)
+                          else '有未完成项')
         record = [row['seq'], row['task_number'], row['occurred'], outcome_label(row['outcome']), row['issue'], source_name or '', source_path]
         if include_all_field_photos or not source_name or rows is not None:
             for evidence in row['evidence']:

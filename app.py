@@ -189,7 +189,7 @@ class Application:
     def open_snapshot(self, endpoint, password):
         return robot_snapshot(password, endpoint)
 
-    def raw_download_options(self, source, store, endpoint, password, day, selected):
+    def raw_download_options(self, source, store, endpoint, password, day, selected, data_types=None):
         if self.replay or endpoint.data_format != 'palletflow':
             return {}
         if selected is not None and not any(row['source'] for row in selected):
@@ -204,7 +204,7 @@ class Application:
         options = {'evidence_paths': paths}
         if selected is None:
             options['whole_paths'] = palletflow.day_paths(source, day)
-            if not options['whole_paths']:
+            if not options['whole_paths'] and data_types is None:
                 raise ValueError('该日期没有可下载的视觉感知归档目录')
         return options
 
@@ -383,12 +383,22 @@ class Application:
             if not self.replay and self.connection.password is None and needs_source:
                 raise ValueError('请先在右上角设置机器人连接')
             return self.jobs.submit('下载原始数据',
-                                    lambda p:self.fetch_raw(store,endpoint,self.connection.password,day,destination,selected,rows,params['filters'],p),
+                                    lambda p:self.fetch_raw(store,endpoint,self.connection.password,day,destination,selected,rows,params['filters'],p,params.get('data_types')),
                                     params)
         raise FileNotFoundError
 
     def download_selection(self, day, payload):
         query = {k:str(payload.get('filters',{}).get(k,'')) for k in FILTERS if payload.get('filters',{}).get(k)}
+        data_types = payload.get('data_types')
+        if data_types is not None:
+            if (not isinstance(data_types, list) or not data_types or len(data_types) > len(palletflow.DATA_TYPE_LABELS)
+                    or any(not isinstance(name, str) or name not in palletflow.DATA_TYPE_LABELS for name in data_types)):
+                raise ValueError('请选择至少一种有效的机器人数据类型')
+            if self.replay or self.connection.endpoint.data_format != 'palletflow':
+                raise ValueError('数据类型筛选仅适用于 PalletFlow 机器人')
+            picked = set(data_types)
+            data_types = [name for name in palletflow.DATA_TYPE_LABELS if name in picked]
+            query['data_types'] = data_types
         scope = payload['scope']
         if scope not in ('all','filtered','selected','timed'):
             raise ValueError('无效下载范围')
@@ -409,8 +419,10 @@ class Application:
             selected = [row for row in selected if within_time(row,start,end)]
             if not selected:
                 raise ValueError('这个范围内没有可下载的记录')
+        if data_types is not None:
+            query['data_types'] = data_types
         params = {'day':day,'scope':scope,'filters':query,'profile':self.connection.endpoint.key,
-                  'start':payload.get('start',''),'end':payload.get('end',''),
+                  'start':payload.get('start',''),'end':payload.get('end',''),'data_types':data_types,
                   'selected_count':None if selected is None else len(selected)}
         return params, selected, rows
 
@@ -480,16 +492,16 @@ class Application:
                 count = fetch_photos(source,store,row)
         return {'stage':'照片读取完成','message':f'找到 {count} 张可读照片' if count else '此记录没有可读的头摄照片'}
 
-    def fetch_raw(self, store, endpoint, password, day, destination, selected, rows, query, progress):
+    def fetch_raw(self, store, endpoint, password, day, destination, selected, rows, query, progress, data_types=None):
         progress(stage='连接数据源')
         if selected is not None and not any(r['source'] for r in selected):
             return download(None,store,day,destination,selected,rows,query,progress,
-                            namespace=endpoint.key if endpoint.key != Endpoint().key else '')
+                            namespace=endpoint.key if endpoint.key != Endpoint().key else '', data_types=data_types)
         reader = self.source(endpoint,password) if self.replay else robot(password,endpoint,parallel=True)
         with reader as source:
-            options = self.raw_download_options(source, store, endpoint, password, day, selected)
+            options = self.raw_download_options(source, store, endpoint, password, day, selected, data_types)
             return download(source,store,day,destination,selected,rows,query,progress,
-                            namespace=endpoint.key if endpoint.key != Endpoint().key else '', **options)
+                            namespace=endpoint.key if endpoint.key != Endpoint().key else '', data_types=data_types, **options)
 
 
 class Handler(BaseHTTPRequestHandler):

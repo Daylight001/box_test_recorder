@@ -97,15 +97,50 @@ def source_record(day, directory, doc, unreadable=False):
             source_warnings.append('JSON 格位与目录名不一致，需核对')
         a, b = a or capture['pick'], b or capture['place']
     result_pick, result_place = (x.get('result') or {} for x in (pick, place))
+    pick_status = str(pick.get('status') or '未知')
+    place_status = str(place.get('status') or '未知')
+    pick_code = str(result_pick.get('code') or '')
+    place_code = str(result_place.get('code') or '')
+    messages = [str((x.get('result') or {}).get('message') or x.get('message')).strip()
+                for x in (pick, place) if (x.get('result') or {}).get('message') or x.get('message')]
+    messages = [message for message in messages if message.casefold() not in ('ok', 'success', 'successful')]
+    robot_message = ' / '.join(messages)
+    failed_step = bool(re.search(r'execute_(?:pick|place)\s*步骤失败', robot_message, re.IGNORECASE))
+    explicit_timeout = bool(re.search(r'步骤.{0,12}超时|\btimeout\b|timed out', robot_message, re.IGNORECASE))
+    explicit_stop = bool(re.search(r'手动停止|manual(?:ly)?[_ -]?stop', robot_message, re.IGNORECASE))
+    pick_failed = pick_status == '失败' or pick_code == 'STATION-PICK-EMPTY' or bool(
+        re.search(r'execute_pick\s*步骤失败', robot_message, re.IGNORECASE))
+    confirmed_error = (pick_status in ('失败', '中断') or place_status in ('失败', '中断') or failed_step
+                       or pick_code == 'STATION-PICK-EMPTY' or explicit_timeout or explicit_stop)
+    issue = ''
+    if confirmed_error and explicit_timeout:
+        issue = '步骤超时'
+    elif confirmed_error and explicit_stop:
+        issue = '手动停止'
+    elif confirmed_error and pick_failed:
+        issue = '抓取失败'
+    error_codes = [code for code in (pick_code, place_code) if code]
+    description = robot_message
+    missing_codes = [code for code in error_codes if code not in description]
+    if missing_codes:
+        suffix = '错误码：' + '、'.join(missing_codes)
+        description = f'{description}（{suffix}）' if description else suffix
+    if confirmed_error and not description:
+        failed_actions = [label for status, label in ((pick_status, '抓取'), (place_status, '放置'))
+                          if status in ('失败', '中断')]
+        label = '、'.join(failed_actions) if failed_actions else '机器人作业'
+        description = f'{label}执行失败或中断；机器人未提供详细报错。'
     return {'source': directory, 'source_time': start, 'task_id': str(task.get('task_id') or ''),
             'task_number': number_from_id(str(task.get('task_id') or '')), 'pick_slot': a, 'place_slot': b,
             'robot_pallet': str(place_slot.get('pallet') or ''), 'robot_station': str(place_slot.get('station') or ''),
-            'job_id': str(task.get('job_id') or ''), 'pick_status': str(pick.get('status') or '未知'),
+            'job_id': str(task.get('job_id') or ''), 'pick_status': pick_status,
             'robot_pick_method': pick['method'] if pick.get('method') in PICK_METHODS else '',
             'robot_place_method': place['method'] if place.get('method') in PLACE_METHODS else '',
-            'place_status': str(place.get('status') or '未知'), 'robot_pick_code': str(result_pick.get('code') or ''),
-            'robot_place_code': str(result_place.get('code') or ''),
-            'robot_message': ' / '.join(str(x.get('message')) for x in (result_pick, result_place) if x.get('message')),
+            'place_status': place_status, 'robot_pick_code': pick_code,
+            'robot_place_code': place_code,
+            'robot_message': robot_message,
+            'outcome': '执行异常' if confirmed_error else '待确认',
+            'issue': issue, 'description': description if confirmed_error else '',
             'source_warning': '；'.join(source_warnings), 'source_ready': int(bool(doc)),
             **({'source_aliases': doc['source_aliases']} if doc.get('source_aliases') else {})}
 
@@ -445,6 +480,9 @@ class Store:
                     for slot in ('pick_slot', 'place_slot'):
                         if fields[slot] and (not existing['edited'] or not existing[slot]):
                             partial[slot] = fields[slot]
+                    if existing['edited']:
+                        for key in ('outcome', 'issue', 'description'):
+                            partial.pop(key, None)
                     if not existing['edited']:
                         partial['task_number'] = fields['task_number']
                         if captured := capture_time(day,fields['source']):
@@ -712,7 +750,7 @@ def record_usage(row):
 
 FILTERS = ('task_number', 'color', 'phase_id', 'issue', 'pick_method', 'place_method', 'route',
            'excluded', 'record_usage', 'omit_debug', 'mode')
-MODES = ('放置错误', '放置失败', '待确认', '机器人放置失败', '机器人抓放失败', '执行异常')
+MODES = ('放置错误', '放置成功', '放置失败', '待确认', '机器人放置失败', '机器人抓放失败', '执行异常')
 
 
 def outcome_label(value):

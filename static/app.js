@@ -10,6 +10,7 @@ const editDialog = $('edit-dialog');
 const photoTypes = {'image/png':'png','image/jpeg':'jpg','image/webp':'webp'};
 const pendingPhotos = [];
 let lowerHint = {}, lowerRequest = 0;
+let robotErrorPrefill = false;
 let methodHints = {}, methodRequest = 0;
 let nextPastedPhoto = 1;
 let savingRecord = false;
@@ -35,6 +36,8 @@ const options = (values, empty=null) => (empty === null ? '' : `<option value=""
 }).join('');
 const fields = name => editor.elements.namedItem(name);
 const usageLabels = {formal:'正式测试', debug:'调试', legacy:'历史排除，待核实'};
+const directionLabel = value => ({'前':'向前','后':'向后','左':'向左','右':'向右'}[value] || value || '');
+const recordIssueLabel = row => [row.issue, row.direction ? directionLabel(row.direction) : ''].filter(Boolean).join(' · ');
 const filters = () => Object.fromEntries([...document.querySelectorAll('.filter')].filter(el=>el.value).map(el=>[el.id,el.value]));
 const day = () => $('day').value;
 const params = extra => new URLSearchParams({day:day(), ...extra});
@@ -163,7 +166,7 @@ function render() {
     return `<tr data-record="${r.id}" class="record-row"><td class="seq">${r.seq}</td><td class="time" title="${html(r.occurred)}">${html(r.occurred.slice(11,19))}</td><td><b class="task">${html(r.task_number || '—')}</b></td>
       <td class="slots">${html(r.pick_slot || '—')} <span>→</span> ${html(r.place_slot || '—')}</td>
       <td>${html(r.pick_method || '—')}</td><td>${html(r.place_method || '—')}</td><td>${html(r.color)}</td>
-      <td title="${html(title)}"><span class="tag ${style}">${html(outcomeLabel(r.outcome))}</span>${r.excluded ? ` <span class="tag">${html(usageLabels[r.record_usage] || usageLabels.legacy)}</span>` : ''}${r.issue && r.outcome!=='待确认' ? ` <small>${html(r.issue)}</small>` : ''}</td>
+      <td title="${html(title)}"><span class="tag ${style}">${html(outcomeLabel(r.outcome))}</span>${r.excluded ? ` <span class="tag">${html(usageLabels[r.record_usage] || usageLabels.legacy)}</span>` : ''}${recordIssueLabel(r) && r.outcome!=='待确认' ? ` <small>${html(recordIssueLabel(r))}</small>` : ''}</td>
       <td class="note">${html(r.pick_status)} / ${html(r.place_status)}</td><td class="note">${html(r.phase)}</td>
       <td><button class="record-link" aria-label="编辑第 ${r.seq} 条记录" title="编辑第 ${r.seq} 条记录">${r.outcome==='待确认'?'确认':'编辑'}</button></td></tr>`;
   }).join('');
@@ -222,6 +225,9 @@ function showMachine(row) {
 
 function fillEditor(payload={}) {
   const row = payload.record;
+  const loggedFailure = ['失败','中断'].includes(row?.pick_status) || ['失败','中断'].includes(row?.place_status);
+  const explicitFailureText = /execute_(?:pick|place)\s*步骤失败|\btimeout\b|timed out|超时|手动停止/i.test(row?.robot_message || '');
+  robotErrorPrefill = Boolean(row?.source && !row.edited && row.outcome==='执行异常' && (loggedFailure || explicitFailureText));
   recordRevision = row?.revision;
   candidateRevisions = new Map((payload.candidates || []).map(row=>[String(row.id), row.revision]));
   const audit = $('record-editor-audit');
@@ -299,6 +305,7 @@ function updateLowerReview() {
   $('direction-field').hidden = !placementFailed;
   fields('direction').disabled = !placementFailed;
   $('exception-type-field').hidden = outcome!=='执行异常';
+  $('robot-error-prefill').hidden = !robotErrorPrefill || outcome!=='执行异常';
   $('exception-fields').hidden = !['放置失败','执行异常'].includes(outcome) && !fields('description').value;
   const select = fields('lower_color');
   const slot = fields('place_slot').value.trim();
@@ -614,6 +621,13 @@ async function scanDay(manual=false) {
 }
 const downloadOutcomes = {failures:'放置失败',anomalies:'执行异常'};
 const rawScope = () => document.querySelector('[name="raw-scope"]:checked').value;
+const rawTypeLabels = {
+  'perc-grasp':'抓取感知','grasp-selection':'抓取选框','hold-verification':'持箱复核',
+  'perc-place':'放置感知','place-selection':'放置选框','place-verification':'放箱复核',
+  'wrist_capture':'手腕快拍','wrist_ibvs':'手腕微调'
+};
+const rawDataTypes = () => document.querySelector('[name="raw-type-mode"]:checked').value==='custom'
+  ? [...document.querySelectorAll('[name="raw-type"]:checked')].map(input=>input.value) : null;
 const reportMode = () => document.querySelector('[name="report-format"]:checked').value;
 const materialPresets = {xlsx:['xlsx'],csv:['csv'],pdf:['pdf'],zip:['xlsx','csv','pdf','photos','portable']};
 const materialDescriptions = {xlsx:'测试明细、统计汇总和异常明细。',csv:'测试明细，便于脚本读取和跨日合并。',
@@ -741,17 +755,20 @@ function visibleCatalog() {
 function updateDownloadButton() {
   const scope = rawScope();
   const rows = visibleCatalog();
+  const types = rawDataTypes();
+  const availableTypes = new Set((catalog?.perception || []).map(item=>item.stage));
+  const typeAllowed = types===null || (types.length>0 && types.some(type=>availableTypes.has(type)));
   const wholeDay = scope==='all' && !timeFilter().some(Boolean) && catalog?.dates.includes(catalog.day);
   const unlinked = unlinkedDownloadCount();
   const selected = rows.filter(row=>chosenSources.has(row.source));
   const allowed = scope==='selected' ? selected.length : wholeDay || rows.length || unlinked;
-  $('start-download').disabled = Boolean(jobRequestPending || (!queueAvailable && isActive()) || !catalog || !allowed);
+  $('start-download').disabled = Boolean(jobRequestPending || (!queueAvailable && isActive()) || !catalog || !allowed || !typeAllowed);
   const count = scope==='selected' ? selected.length : rows.length;
   if (shared) {
-    $('start-download').textContent = wholeDay ? '打包全天原始数据' : downloadOutcomes[scope] ? `打包${outcomeLabel(downloadOutcomes[scope])}记录` : '打包所选原始数据';
+    $('start-download').textContent = types ? (wholeDay ? '打包全天已选类型' : '打包所选原始数据') : wholeDay ? '打包全天原始数据' : downloadOutcomes[scope] ? `打包${outcomeLabel(downloadOutcomes[scope])}记录` : '打包所选原始数据';
     return;
   }
-  $('start-download').textContent = queueAvailable && isActive() ? '加入下载队列' : wholeDay ? '下载全天原始数据' : downloadOutcomes[scope] ? `下载${outcomeLabel(downloadOutcomes[scope])}` : count ? `下载 ${count} 条` : '开始下载';
+  $('start-download').textContent = queueAvailable && isActive() ? '加入下载队列' : types && wholeDay ? '下载全天已选类型' : wholeDay ? '下载全天原始数据' : downloadOutcomes[scope] ? `下载${outcomeLabel(downloadOutcomes[scope])}` : count ? `下载 ${count} 条` : '开始下载';
 }
 
 function unlinkedDownloadCount() {
@@ -763,13 +780,22 @@ function unlinkedDownloadCount() {
 
 function renderCatalog() {
   const rows = visibleCatalog();
+  const types = rawDataTypes();
+  $('raw-type-fieldset').hidden = !catalog?.palletflow;
+  $('raw-type-options').hidden = types===null;
   const selectable = rawScope()==='selected';
   $('catalog-note').textContent = catalog ? `机器人有 ${catalog.dates.length} 个日期目录 · 本日 ${catalog.records.length} 条${catalog.palletflow ? '已同步作业' : '执行目录'}` : '选择日期后读取机器人目录。';
   const outcome = downloadOutcomes[rawScope()];
   const unlinked = unlinkedDownloadCount();
   const missing = unlinked ? ` 另有 ${unlinked} 条仅有本地记录，随清单保存。` : '';
-  $('scope-note').textContent = invalidTime() ? '起始时间不能晚于结束时间。' : selectable ? '勾选要下载的记录。时间留空可查看全天。' : outcome ? `按现场结果「${outcome}」筛选。${missing}` : catalog?.palletflow ? (timeFilter().some(Boolean) ? '按作业开始时间筛选，下载已关联的感知、选框与复核归档。' : '全天下载包含全部视觉感知、选框、复核与手腕微调归档目录，包括未关联数据。') : timeFilter().some(Boolean) ? '下载时间范围内的完整执行目录，含结束时间所在分钟。' : '时间留空时，下载日期目录内的全部原始文件。';
-  if (catalog?.palletflow && (selectable || outcome)) $('scope-note').textContent += ' 未关联感知目录的作业随清单保存。';
+  $('scope-note').textContent = invalidTime() ? '起始时间不能晚于结束时间。' : selectable ? '勾选要下载的记录。时间留空可查看全天。' : outcome ? `按现场结果「${outcome}」筛选。${missing}` : catalog?.palletflow ? (timeFilter().some(Boolean) ? '按作业开始时间筛选，只下载作业明确关联的目录。' : '全部类型时包含当天全部归档目录，包括未关联数据。') : timeFilter().some(Boolean) ? '下载时间范围内的完整执行目录，含结束时间所在分钟。' : '时间留空时，下载日期目录内的全部原始文件。';
+  if (catalog?.palletflow && (selectable || outcome)) $('scope-note').textContent += ' 未关联的作业会列入清单。';
+  if (catalog?.palletflow) {
+    const availableTypes = new Set((catalog.perception || []).map(item=>item.stage));
+    const summary = types===null ? '全部类型（包含未关联目录）' : types.map(type=>`${rawTypeLabels[type]}（${type}）`).join('、') || '尚未选择';
+    const missingTypes = types?.filter(type=>!availableTypes.has(type)) || [];
+    $('scope-note').textContent += ` 本次下载：${summary}。` + (missingTypes.length ? `当天无数据：${missingTypes.map(type=>rawTypeLabels[type]).join('、')}。` : '');
+  }
   $('catalog-empty').hidden = Boolean(rows.length);
   $('catalog-empty').textContent = catalog ? '当前范围没有匹配的执行目录。' : '加载后在这里预览当天的执行目录。';
   $('catalog-rows').innerHTML = rows.map(row=>`<tr><td><input type="checkbox" value="${html(row.source)}" aria-label="勾选 ${html(row.occurred.slice(11,19))} ${html(row.pick_slot)} 到 ${html(row.place_slot)}" ${selectable?'':'disabled'} ${selectable && chosenSources.has(row.source)?'checked':''}></td><td class="time">${html(row.occurred.slice(11,19))}</td><td title="${html(row.source)}">${row.task_number?`<strong>${html(row.task_number)}</strong>　`:''}${html(row.pick_slot)} → ${html(row.place_slot)}</td><td><span class="tag ${row.outcome==='放置失败'?'fail':row.outcome==='执行异常'?'warn':row.outcome==='放置成功'?'pass':''}">${html(outcomeLabel(row.outcome))}</span></td></tr>`).join('');
@@ -786,6 +812,8 @@ async function startDownload() {
   const [start,end] = timeFilter();
   if (!catalog || invalidTime()) return;
   const data = {day:catalog.day,profile:catalog.profile,start,end};
+  const types = rawDataTypes();
+  if (types!==null) data.data_types = types;
   if (!shared) data.destination = $('destination').value;
   const rows = visibleCatalog();
   if (downloadOutcomes[scope]) Object.assign(data,{scope:'filtered',filters:{mode:downloadOutcomes[scope]}});
@@ -845,7 +873,7 @@ async function renderReceived(query, ticket) {
   $('received-summary').textContent = `当前查看 ${stats['总记录']} 条 · 正式放置到位率 ${stats['到位率']} · 执行异常 ${stats['执行异常合计']} 条`;
   $('received-rows').innerHTML = rows.map(r=>`<tr><td>${html(r.occurred.slice(0,19).replace('T',' '))}<br><small>原序号 ${html(r.seq)} · 任务 ${html(r.task_number || '—')}</small></td>
     <td>${html(r.pick_slot || '—')} → ${html(r.place_slot || '—')}<br><small>${html(r.phase)} · ${html(r.color)}／${html(r.lower_report)}</small></td>
-    <td>${html(outcomeLabel(r.outcome))}<br><small>${html(usageLabels[r.record_usage])}${r.issue ? ` · ${html(r.issue)}` : ''}</small></td>
+    <td>${html(outcomeLabel(r.outcome))}<br><small>${html(usageLabels[r.record_usage])}${recordIssueLabel(r) ? ` · ${html(recordIssueLabel(r))}` : ''}</small></td>
     <td><details><summary>查看详情${r.evidence.length ? ` · ${r.evidence.length} 张照片` : ''}</summary><p>${html(r.robot_message || '无机器人日志')}</p>
     <p>${html(r.pick_method)} · ${html(r.place_method)} · ${html(r.pick_status)}／${html(r.place_status)}</p>
     ${r.description ? `<p>说明：${html(r.description)}</p>` : ''}${r.notes ? `<p>备注：${html(r.notes)}</p>` : ''}
@@ -1086,6 +1114,10 @@ $('load-catalog').onclick = loadCatalog;
 $('remote-day').onchange = ()=>{ clearCatalog(); $('load-catalog').disabled=false; if ($('remote-day').value) void loadCatalog(); };
 $('remote-day-options').onchange = ()=>{ if ($('remote-day-options').value) { $('remote-day').value=$('remote-day-options').value; $('remote-day').onchange(); } };
 for (const radio of document.querySelectorAll('[name="raw-scope"]')) radio.onchange = renderCatalog;
+for (const radio of document.querySelectorAll('[name="raw-type-mode"]')) radio.onchange = renderCatalog;
+for (const input of document.querySelectorAll('[name="raw-type"]')) input.onchange = renderCatalog;
+$('raw-type-select-all').onclick = ()=>{ for (const input of document.querySelectorAll('[name="raw-type"]')) input.checked=true; renderCatalog(); };
+$('raw-type-clear').onclick = ()=>{ for (const input of document.querySelectorAll('[name="raw-type"]')) input.checked=false; renderCatalog(); };
 for (const id of ['remote-start','remote-end']) $(id).onchange = renderCatalog;
 $('clear-time').onclick = ()=>{ $('remote-start').value=$('remote-end').value=''; renderCatalog(); };
 $('catalog-rows').onchange = event=>{

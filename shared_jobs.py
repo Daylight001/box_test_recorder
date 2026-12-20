@@ -219,9 +219,9 @@ class RawQueue:
                 options = {}
                 if source is not None and self.download_options:
                     progress(stage='读取机器人原始目录')
-                    options = self.download_options(source, params['day'], selected)
+                    options = self.download_options(source, params['day'], selected, params.get('data_types'))
                 result = download(source, self.store, params['day'], work / 'cache', selected, rows,
-                                  params['filters'], progress, include_all_field_photos=True, **options)
+                                  params['filters'], progress, include_all_field_photos=True, data_types=params.get('data_types'), **options)
             packed = zip_download(result['path'], progress)
             target = Path(packed['path'])
             with target.open('rb') as stream:
@@ -233,7 +233,7 @@ class RawQueue:
             sealed = target.replace(work / f'{digest}.zip')
             archive = {'sha256': digest, 'size': sealed.stat().st_size,
                        'packed_at': datetime.now(UTC).isoformat(timespec='milliseconds'),
-                       'filename': f'机器人原始数据_{params["day"]}_{jid[:8]}' + ('_部分.zip' if result['error_count'] else '.zip'),
+                       'filename': f'机器人原始数据_{params["day"]}' + (f'_自选_{"+".join(params["data_types"])}' if params.get('data_types') else '') + f'_{jid[:8]}' + ('_部分.zip' if result['error_count'] else '.zip'),
                        'url': f'/raw/{self.profile}/{jid}/{digest}' if self.profile else f'/raw/{jid}/{digest}'}
             state.update(reused=result['reused'], downloaded=result['downloaded'], error_count=result['error_count'],
                          message=f'当天待确认 {spec["waiting"]} 条 · 已复用 {result["reused"]} 个文件 · 文件问题 {result["error_count"]} 项')

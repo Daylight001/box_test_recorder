@@ -5,6 +5,7 @@ from datetime import date
 
 from palletflow_feed import (
     ARCHIVE_PHASES,
+    DATA_TYPE_LABELS,
     ATTEMPT,
     PHASES,
     TWO_LEVEL_PHASES,

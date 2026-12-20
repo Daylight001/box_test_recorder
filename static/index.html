@@ -125,6 +125,23 @@
             <label><input type="radio" name="raw-scope" value="anomalies">执行异常</label>
             <label><input type="radio" name="raw-scope" value="selected">手动勾选</label>
           </fieldset>
+          <fieldset id="raw-type-fieldset" class="raw-type-picker" hidden>
+            <legend>数据类型</legend>
+            <div class="raw-type-modes"><label><input type="radio" name="raw-type-mode" value="all" checked>全部类型（默认）</label><label><input type="radio" name="raw-type-mode" value="custom">自选类型</label></div>
+            <div id="raw-type-options" hidden>
+              <div class="raw-type-actions"><span class="muted">勾选要下载的原始目录</span><span><button id="raw-type-select-all" type="button">全选</button> <button id="raw-type-clear" type="button">清空</button></span></div>
+              <div class="raw-type-grid">
+                <label><input type="checkbox" name="raw-type" value="perc-grasp"><span>抓取感知<small>perc-grasp</small></span></label>
+                <label><input type="checkbox" name="raw-type" value="grasp-selection"><span>抓取选框<small>grasp-selection</small></span></label>
+                <label><input type="checkbox" name="raw-type" value="hold-verification"><span>持箱复核<small>hold-verification</small></span></label>
+                <label><input type="checkbox" name="raw-type" value="perc-place"><span>放置感知<small>perc-place</small></span></label>
+                <label><input type="checkbox" name="raw-type" value="place-selection"><span>放置选框<small>place-selection</small></span></label>
+                <label><input type="checkbox" name="raw-type" value="place-verification"><span>放箱复核<small>place-verification</small></span></label>
+                <label><input type="checkbox" name="raw-type" value="wrist_capture"><span>手腕快拍<small>wrist_capture</small></span></label>
+                <label><input type="checkbox" name="raw-type" value="wrist_ibvs"><span>手腕微调<small>wrist_ibvs</small></span></label>
+              </div>
+            </div>
+          </fieldset>
           <div class="delivery-fields time-fields"><label>起始时间<input id="remote-start" type="time"></label><label>结束时间<input id="remote-end" type="time"></label><button id="clear-time">全天</button></div>
           <p class="muted" id="scope-note"></p>
           <div class="archive-table table-wrap" tabindex="0" aria-label="机器人执行目录列表"><table>
@@ -176,6 +193,7 @@
     <label class="priority-label">码垛方式<select name="place_method" aria-describedby="place-method-note"></select><small id="place-method-note" aria-live="polite"></small></label>
   </div>
   <div id="exception-fields" class="edit-grid" hidden>
+    <small id="robot-error-prefill" class="muted wide-field" hidden>根据机器人失败日志预填；请结合现场情况核对，可修改后保存。</small>
     <label class="priority-label" id="failure-reason-field" hidden>失败原因<select name="failure_reason" aria-describedby="legacy-failure-note"></select><small id="legacy-failure-note" hidden></small></label>
     <label class="priority-label" id="exception-type-field" hidden>异常类型<select name="issue"></select><small id="legacy-exception-note" hidden>旧记录曾填「放偏」。如需重新归类，请选择「放置未到位」。</small></label>
     <label id="direction-field" hidden>偏移方向<select name="direction" aria-describedby="direction-guide" disabled></select>

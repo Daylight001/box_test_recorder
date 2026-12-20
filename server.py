@@ -248,8 +248,8 @@ class SharedService:
                 await run_in_threadpool(app.jobs.shutdown)
 
     def make_queue(self, app, source, profile=None):
-        def download_options(reader, day, selected):
-            return app.raw_download_options(reader, app.store, app.robot_endpoint(), None, day, selected)
+        def download_options(reader, day, selected, data_types=None):
+            return app.raw_download_options(reader, app.store, app.robot_endpoint(), None, day, selected, data_types)
 
         return RawQueue(app.store, source, max_job_mib=self.args.max_job_mib,
                         retention_days=self.args.retention_days, max_jobs=self.args.max_jobs,
