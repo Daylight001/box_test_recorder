@@ -28,6 +28,7 @@ const photoFlags = new Map();
 const removedFieldPhotos = new Set();
 let robotEvidenceItems = [];
 let robotEvidenceSelected = new Set();
+let robotEvidenceCategories = new Set();
 let robotEvidenceTimer, robotEvidenceRequest = 0;
 
 const html = value => String(value ?? '').replace(/[&<>"']/g,ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
@@ -1469,8 +1470,10 @@ function evidenceSelection() {
 
 function renderEvidenceCatalog(items) {
   robotEvidenceItems = items || [];
+  renderEvidenceCategories();
   const keyword = $('robot-evidence-filter').value.trim().toLowerCase();
-  const visible = robotEvidenceItems.filter(item=>!keyword || `${item.name} ${item.path}`.toLowerCase().includes(keyword));
+  const visible = robotEvidenceItems.filter(item=>(!robotEvidenceCategories.size || robotEvidenceCategories.has(item.category))
+    && (!keyword || `${item.name} ${item.path}`.toLowerCase().includes(keyword)));
   const list = $('robot-evidence-list');
   list.innerHTML = visible.length ? visible.map((item,index)=>{
     const url = `/robot-image?${new URLSearchParams({day:day(),id:current,path:item.path,profile:state.profile})}`;
@@ -1481,6 +1484,15 @@ function renderEvidenceCatalog(items) {
     </article>`;
   }).join('') : `<p class="muted">${robotEvidenceItems.length ? '没有匹配文件名的图片。' : '当前测试没有找到可读取的机器人图片。'}</p>`;
   $('robot-evidence-count').textContent = `候选 ${robotEvidenceItems.length} 张，当前显示 ${visible.length} 张，已选 ${robotEvidenceSelected.size} 张`;
+}
+
+function renderEvidenceCategories() {
+  const labels = new Map();
+  for (const item of robotEvidenceItems) labels.set(item.category,item.category_label);
+  const order = ['perc-grasp','grasp-selection','hold-verification','perc-place','place-selection','place-verification','wrist_capture','wrist_ibvs'];
+  $('robot-evidence-categories').innerHTML = order.filter(category=>labels.has(category)).map(category=>
+    `<button type="button" class="evidence-category-filter ${robotEvidenceCategories.has(category)?'selected':''}" data-evidence-category-filter="${html(category)}">${html(labels.get(category))}<small>${html(category)}</small></button>`
+  ).join('');
 }
 
 function refreshEvidenceCount() {
@@ -1504,6 +1516,7 @@ async function loadEvidenceCatalog(quiet=false) {
 
 $('robot-evidence').onclick = guard(async()=>{
   robotEvidenceSelected = new Set();
+  robotEvidenceCategories = new Set();
   $('robot-evidence-filter').value = '';
   $('robot-evidence-dialog').showModal();
   await loadEvidenceCatalog();
@@ -1520,6 +1533,14 @@ $('robot-evidence-list').onchange = event=>{
   refreshEvidenceCount();
 };
 $('robot-evidence-filter').oninput = ()=>renderEvidenceCatalog(robotEvidenceItems);
+$('robot-evidence-categories').onclick = event=>{
+  const button = event.target.closest('[data-evidence-category-filter]');
+  if (!button) return;
+  const category = button.dataset.evidenceCategoryFilter;
+  if (robotEvidenceCategories.has(category)) robotEvidenceCategories.delete(category);
+  else robotEvidenceCategories.add(category);
+  renderEvidenceCatalog(robotEvidenceItems);
+};
 $('robot-evidence-refresh').onclick = guard(()=>loadEvidenceCatalog(),'robot-evidence-notice');
 $('robot-evidence-dialog').addEventListener('close',()=>clearInterval(robotEvidenceTimer));
 $('robot-evidence-toolbar').onclick = event=>{
