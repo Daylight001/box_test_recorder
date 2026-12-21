@@ -26,6 +26,7 @@ let syncRequest, syncDay, lastSync, syncRevision;
 let perceptionKey;
 const photoFlags = new Map();
 const removedFieldPhotos = new Set();
+let robotEvidenceItems = [];
 
 const html = value => String(value ?? '').replace(/[&<>"']/g,ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 const outcomeLabel = value => ({'放置成功':'放置到位','放置失败':'放置未到位','放置错误':'放置未到位',
@@ -314,7 +315,10 @@ function fillEditor(payload={}) {
   renderMethodHints();
   $('edit-title').textContent = row ? `编辑第 ${row.seq} 条记录` : '手工新增测试';
   showMachine(row);
-  $('photos').hidden = !row?.source;
+  $('photos').hidden = !row;
+  $('robot-evidence').hidden = !row;
+  $('photos').disabled = !row?.source;
+  $('robot-evidence').disabled = !row?.source;
   $('link-box').hidden = !payload.candidates?.length;
   selectOptions($('link-candidate'),(payload.candidates||[]).map(x=>[x.id,`第 ${x.seq} 条 · ${x.occurred.slice(11,19)} · ${x.task_number || '未知任务'}`]),'选择候选','');
   renderQuick();
@@ -488,7 +492,7 @@ function placeJobbar() {
 }
 
 function renderJob() {
-  $('photos').disabled = jobRequestPending || (!queueAvailable && isActive()) || jobs.some(job=>job.name==='读取机器人照片' && jobActive(job));
+  $('photos').disabled = jobRequestPending || (!queueAvailable && isActive()) || jobs.some(job=>job.name==='读取抓取箱体照片' && jobActive(job));
   updateDownloadButton();
   const visible = jobs.filter(job=>jobActive(job) || !dismissedJobs.has(job.id));
   if (shared) visible.reverse();
@@ -556,7 +560,7 @@ async function restoreJob() {
     jobs = result.jobs;
     renderJob();
     for (const job of jobs) {
-      if (job.name !== '读取机器人照片' || jobActive(job) || handledPhotos.has(job.id)) continue;
+      if (job.name !== '读取抓取箱体照片' || jobActive(job) || handledPhotos.has(job.id)) continue;
       handledPhotos.add(job.id);
       if (!$('edit-dialog').open || current !== job.params.record || state?.profile !== job.params.profile || day() !== job.params.day) continue;
       if (job.state === 'done') {
@@ -1456,6 +1460,61 @@ $('photos').onclick = guard(async()=>{
   notice('已加入读图队列',false,'editor-notice');
   await startJob('/api/photos',{day:day(),profile:state.profile,id:current});
 },'editor-notice');
+
+function evidenceSelection() {
+  return [...$('robot-evidence-list').querySelectorAll('input[data-evidence-path]:checked')].map(input=>input.dataset.evidencePath);
+}
+
+function renderEvidenceCatalog(items) {
+  robotEvidenceItems = items || [];
+  const list = $('robot-evidence-list');
+  list.innerHTML = robotEvidenceItems.length ? robotEvidenceItems.map((item,index)=>{
+    const url = `/robot-image?${new URLSearchParams({day:day(),id:current,path:item.path,profile:state.profile})}`;
+    return `<article class="evidence-card" data-evidence-category="${html(item.category)}">
+      <label><input type="checkbox" data-evidence-path="${html(item.path)}"><span>${html(item.category_label)}</span></label>
+      <a href="${html(url)}" target="_blank" rel="noopener"><img src="${html(url)}" alt="${html(item.name)}" loading="lazy"></a>
+      <small>${html(item.name)}<br>${html(item.attempt)}</small>
+    </article>`;
+  }).join('') : '<p class="muted">当前测试没有找到可读取的机器人图片。</p>';
+  $('robot-evidence-count').textContent = `共 ${robotEvidenceItems.length} 张候选图片，已选 0 张`;
+}
+
+function refreshEvidenceCount() {
+  $('robot-evidence-count').textContent = `共 ${robotEvidenceItems.length} 张候选图片，已选 ${evidenceSelection().length} 张`;
+  for (const input of $('robot-evidence-list').querySelectorAll('input[data-evidence-path]')) {
+    input.closest('.evidence-card').classList.toggle('selected',input.checked);
+  }
+}
+
+$('robot-evidence').onclick = guard(async()=>{
+  notice('正在读取当前测试关联的机器人图片…',false,'editor-notice');
+  const result = await api('/api/robot-evidence-catalog',{day:day(),profile:state.profile,id:current});
+  renderEvidenceCatalog(result.items);
+  notice('',false,'editor-notice');
+  $('robot-evidence-dialog').showModal();
+},'editor-notice');
+$('robot-evidence-list').onchange = refreshEvidenceCount;
+$('robot-evidence-toolbar').onclick = event=>{
+  const action = event.target.closest('[data-evidence-select]')?.dataset.evidenceSelect;
+  if (!action) return;
+  const cards = [...$('robot-evidence-list').querySelectorAll('.evidence-card')];
+  for (const card of cards) {
+    const input = card.querySelector('input[data-evidence-path]');
+    const category = card.dataset.evidenceCategory || '';
+    input.checked = action==='all' || (action==='pick' && category==='perc-grasp') || (action==='place' && ['perc-place','place-selection','place-verification'].includes(category));
+    if (action==='none') input.checked = false;
+  }
+  refreshEvidenceCount();
+};
+$('robot-evidence-save').onclick = guard(async()=>{
+  const paths = evidenceSelection();
+  if (!paths.length) throw new Error('请至少选择一张机器人图片');
+  const result = await api('/api/robot-evidence',{day:day(),profile:state.profile,id:current,paths});
+  $('robot-evidence-dialog').close();
+  const payload = await api(`/api/record/${current}?${params({})}`);
+  renderPhotos(payload);
+  notice(`已加入 ${result.saved} 张机器人排查图片`,false,'editor-notice');
+},'robot-evidence-notice');
 function photoFeedback(message='', error=false) {
   const feedback = $('photo-feedback');
   feedback.textContent = message;

@@ -29,7 +29,7 @@ from model import (DIRECTIONS, FAILURE_REASONS, FILTERS, ISSUES, MODES, OUTCOMES
 from reports import BASE_MIME, build_export
 import palletflow
 from delivery import MAX_UPLOAD, Deliveries, delivery_evidence, package, selection
-from robot_data import Jobs, LocalSource, RecordSync, download, fetch_photos, robot, robot_snapshot, save_image, photo_color_hint
+from robot_data import Jobs, LocalSource, RecordSync, download, fetch_photos, read_limited, robot, robot_snapshot, save_image, photo_color_hint
 
 STATIC = Path(__file__).resolve().parent / 'static'
 
@@ -381,8 +381,25 @@ class Application:
             if not row['source']:
                 raise ValueError('该记录尚未关联机器人目录')
             store, endpoint, password = self.store, self.robot_endpoint(), self.connection.password
-            return self.jobs.submit('读取机器人照片',lambda p:self.fetch(store,endpoint,password,row,p),
+            return self.jobs.submit('读取抓取箱体照片',lambda p:self.fetch(store,endpoint,password,row,p),
                                     {'day':day,'record':row['id'],'profile':endpoint.key, **({'owner': actor} if actor else {})})
+        if path == '/api/robot-evidence-catalog':
+            row = self.get(f"/api/record/{int(payload['id'])}",{'day':day})['record']
+            if not row['source']:
+                raise ValueError('该记录尚未关联机器人目录')
+            with self.open_snapshot(self.robot_endpoint(), self.connection.password) as feed:
+                paths = palletflow.associations(feed.snapshot(day), self.store.source_aliases(day)).get(row['source'], ())
+            with self.source(self.robot_endpoint(), self.connection.password) as source:
+                return {'items':palletflow.evidence_catalog(source, paths), 'profile':self.connection.endpoint.key}
+        if path == '/api/robot-evidence':
+            row = self.get(f"/api/record/{int(payload['id'])}",{'day':day})['record']
+            if not row['source']:
+                raise ValueError('该记录尚未关联机器人目录')
+            with self.open_snapshot(self.robot_endpoint(), self.connection.password) as feed:
+                paths = palletflow.associations(feed.snapshot(day), self.store.source_aliases(day)).get(row['source'], ())
+            with self.source(self.robot_endpoint(), self.connection.password) as source:
+                count = palletflow.selected_evidence(source, self.store, row, paths, payload.get('paths'))
+            return {'saved':count}
         if path == '/api/download':
             destination = str(payload.get('destination','')).strip().strip('"')
             if not destination or not Path(destination).expanduser().is_absolute():
@@ -446,6 +463,20 @@ class Application:
         if path in ('/app.js', '/style.css'):
             mime = 'text/javascript' if path.endswith('.js') else 'text/css'
             return Content((STATIC / path[1:]).read_bytes(), mime + '; charset=utf-8')
+        if path == '/robot-image':
+            day = day_string(query['day'])
+            row = self.get(f"/api/record/{int(query['id'])}", {'day':day})['record']
+            requested = str(query.get('path',''))
+            if not row['source'] or not requested:
+                raise ValueError('无效的机器人图片请求')
+            with self.open_snapshot(self.robot_endpoint(), self.connection.password) as feed:
+                paths = palletflow.associations(feed.snapshot(day), self.store.source_aliases(day)).get(row['source'], ())
+            with self.source(self.robot_endpoint(), self.connection.password) as source:
+                allowed = {item['path'] for item in palletflow.evidence_catalog(source, paths)}
+                if requested not in allowed:
+                    raise ValueError('图片不属于当前测试记录')
+                content = read_limited(source, tuple(requested.split('/')), 15_000_000)
+            return Content(content, mimetypes.guess_type(requested)[0] or 'image/jpeg')
         if path.startswith('/image/'):
             store = self.deliveries.store(query['dataset']) if query.get('dataset') else self.store
             image = store.image(int(path.rsplit('/', 1)[-1]))
@@ -499,7 +530,7 @@ class Application:
                     paths = palletflow.associations(feed.snapshot(row['day']), store.source_aliases(row['day'])).get(row['source'], ())
                 if not paths:
                     return {'stage':'未关联感知目录','message':'此作业没有可确认关联的感知目录，请查看全天原始数据'}
-                count = palletflow.photos(source,store,row,paths)
+                count = palletflow.grasp_photos(source,store,row,paths)
             else:
                 count = fetch_photos(source,store,row)
         return {'stage':'照片读取完成','message':f'找到 {count} 张可读照片' if count else '此记录没有可读的头摄照片'}

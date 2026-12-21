@@ -112,3 +112,94 @@ def photos(source, store, row, paths):
                     continue
                 counts[kind] += 1
     return sum(counts.values())
+
+
+IMAGE_SUFFIXES = frozenset({'.jpg', '.jpeg', '.png', '.webp'})
+
+
+def _image_entries(source, directory, limit=120):
+    """List image files under one associated attempt tree without changing the robot."""
+    found = []
+    pending = [(tuple(directory), 0)]
+    seen = set()
+    while pending and len(found) < limit:
+        current, depth = pending.pop(0)
+        if current in seen or depth > 2:
+            continue
+        seen.add(current)
+        try:
+            entries = source.list(current)
+        except (OSError, ValueError, FileNotFoundError):
+            continue
+        for entry in sorted(entries, key=lambda item: item.name):
+            parts = (*current, entry.name)
+            if stat.S_ISDIR(entry.mode) and depth < 2:
+                pending.append((parts, depth + 1))
+            elif stat.S_ISREG(entry.mode) and entry.name.lower().endswith(tuple(IMAGE_SUFFIXES)):
+                found.append({'path': '/'.join(parts), 'name': entry.name, 'size': entry.size})
+                if len(found) >= limit:
+                    break
+    return found
+
+
+def evidence_catalog(source, paths, limit=160):
+    labels = {phase: DATA_TYPE_LABELS.get(phase, phase) for phase in ARCHIVE_PHASES}
+    items = []
+    seen = set()
+    for base in paths:
+        if len(base) not in (2, 3) or base in seen:
+            continue
+        seen.add(base)
+        for item in _image_entries(source, base, max(1, limit - len(items))):
+            item.update(category=base[0], category_label=labels.get(base[0], base[0]),
+                        attempt='/'.join(base))
+            items.append(item)
+            if len(items) >= limit:
+                return items
+    return items
+
+
+def grasp_photos(source, store, row, paths):
+    """Save only the head-camera grasp photos used for box-colour inspection."""
+    counts = 0
+    for base in paths:
+        if len(base) != 3 or base[0] != 'perc-grasp':
+            continue
+        directory = (*base, 'raw')
+        try:
+            if not all(stat.S_ISDIR(source.attr(directory[:depth]).mode)
+                       for depth in range(1, len(directory) + 1)):
+                continue
+            names = sorted(entry.name for entry in source.list(directory)
+                           if stat.S_ISREG(entry.mode) and entry.name.endswith('_color_head.jpg'))
+        except (OSError, ValueError):
+            continue
+        for name in names:
+            try:
+                content = read_limited(source, (*directory, name), 10_000_000)
+                save_image(store, row['id'], content, '机器人抓取箱体照片', '机器人抓取照片',
+                           '/'.join((*directory, name)))
+                counts += 1
+            except (OSError, ValueError):
+                continue
+    return counts
+
+
+def selected_evidence(source, store, row, paths, selected):
+    allowed = {item['path']: item for item in evidence_catalog(source, paths)}
+    if not isinstance(selected, list) or len(selected) > 30:
+        raise ValueError('每次最多选择 30 张机器人排查图片')
+    count = 0
+    for remote_key in selected:
+        item = allowed.get(str(remote_key))
+        if not item:
+            raise ValueError('所选图片不属于当前测试记录')
+        try:
+            content = read_limited(source, tuple(item['path'].split('/')), 15_000_000)
+            save_image(store, row['id'], content,
+                       f"机器人排查图片 · {item['category_label']} · {item['name']}",
+                       '机器人排查图片', item['path'])
+            count += 1
+        except (OSError, ValueError) as error:
+            raise ValueError(f"读取图片失败：{item['name']} · {error}") from error
+    return count

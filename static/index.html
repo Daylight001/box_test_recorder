@@ -238,8 +238,15 @@
   <div id="link-box" class="link-box" hidden><label>匹配机器人记录<select id="link-candidate"></select></label><button type="button" id="link-record">确认关联</button></div>
   <button type="button" id="reload-conflict" hidden>放弃草稿并重新读取</button>
   <div id="editor-notice" class="notice" aria-live="polite" hidden></div>
-  <div class="dialog-footer actions"><button type="button" id="photos" hidden>读取机器人照片</button><button type="submit" class="primary">保存记录</button></div>
+  <div class="dialog-footer actions"><button type="button" id="photos" hidden>读取机器人抓取箱体照片</button><button type="button" id="robot-evidence" hidden>选择机器人排查图片</button><button type="submit" class="primary">保存记录</button></div>
 </form></dialog>
+<dialog id="robot-evidence-dialog"><div class="dialog-body evidence-picker">
+  <div class="dialog-head"><div><h2>选择机器人排查图片</h2><small class="muted">从当前测试关联的机器人资料中选择，原始数据保持只读。</small></div><button type="button" class="close" data-close="robot-evidence-dialog" aria-label="关闭">×</button></div>
+  <div id="robot-evidence-toolbar" class="actions evidence-toolbar"><button type="button" data-evidence-select="all">全选</button><button type="button" data-evidence-select="none">取消全选</button><button type="button" data-evidence-select="pick">只看抓取</button><button type="button" data-evidence-select="place">只看放置</button><span id="robot-evidence-count" class="muted"></span></div>
+  <div id="robot-evidence-list" class="evidence-grid"></div>
+  <div id="robot-evidence-notice" class="notice" hidden aria-live="polite"></div>
+  <div class="dialog-footer actions"><button type="button" data-close="robot-evidence-dialog">取消</button><button type="button" id="robot-evidence-save" class="primary">加入测试记录</button></div>
+</div></dialog>
 <dialog id="config-dialog"><form id="config-form" class="dialog-body compact">
   <div class="dialog-head"><h2>机器人连接</h2><button type="button" class="close" data-close="config-dialog" aria-label="关闭">×</button></div>
   <p id="server-connection-help" class="muted" hidden>由 Ubuntu 服务器同步记录。更新同一台机器人的 IP 可沿用原档案。换机器人或数据格式时请选择「新建连接」。</p>
