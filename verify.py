@@ -19,7 +19,7 @@ from connections import ConnectionSettings, Endpoint, SUPPORTED_PASSWORD_STORAGE
 from openpyxl import load_workbook
 from PIL import Image
 
-from model import Store, filtered, metrics, source_record, summaries
+from model import Store, filtered, metrics, phase_scope, source_record, summaries
 from reports import build_export
 from robot_data import DownloadInterrupted, Jobs, SftpSource, LocalSource, RecordSync, disk_path, download, photo_color_hint, save_image, scan, zip_download
 
@@ -63,6 +63,56 @@ class Verification(unittest.TestCase):
     def save_photo(self, rid):
         out=io.BytesIO(); Image.new('RGB',(480,270),(230,180,40)).save(out,'JPEG')
         return save_image(self.store,rid,out.getvalue(),'异常现场.jpg','现场')
+
+    def test_phase_scope_all_single_and_inclusive_range(self):
+        self.store.add_phase(DAY, {'name':'阶段二','started':DAY+'T10:00:00',
+                                   'pick_method':'双臂直抓','place_method':'侧推式放'})
+        self.store.add_phase(DAY, {'name':'阶段三','started':DAY+'T11:00:00',
+                                   'pick_method':'双臂直抓','place_method':'侧推式放'})
+        phases = self.store.setup(DAY)['phases']
+        rows = []
+        for second, phase in enumerate(phases):
+            rows.append({'id':second+1,'phase_id':phase['id']})
+        all_rows, all_label = phase_scope(rows,phases)
+        one_row, one_label = phase_scope(rows,phases,'single',phases[1]['id'])
+        range_rows, range_label = phase_scope(rows,phases,'range',phases[0]['id'],phases[1]['id'])
+        self.assertEqual((len(all_rows),all_label),(3,'全部阶段'))
+        self.assertEqual((one_row,one_label),([rows[1]],'阶段：阶段二'))
+        self.assertEqual(range_rows,[rows[0],rows[1]])
+        self.assertIn('默认阶段 至 阶段二',range_label)
+        with self.assertRaisesRegex(ValueError,'起始阶段不能晚于结束阶段'):
+            phase_scope(rows,phases,'range',phases[2]['id'],phases[0]['id'])
+        with self.assertRaisesRegex(ValueError,'请选择有效的测试阶段'):
+            phase_scope(rows,phases,'single','9999')
+        self.assertEqual(phase_scope(rows,list(reversed(phases)),'range',phases[0]['id'],phases[1]['id'])[0],range_rows)
+        self.assertEqual(filtered(rows,{'phase_ids':f"{phases[0]['id']},{phases[1]['id']}"}),range_rows)
+        with self.assertRaisesRegex(ValueError,'无效的阶段范围'):
+            filtered(rows,{'phase_ids':'1,invalid'})
+
+    def test_state_phase_scope_drives_summary_and_rows_but_other_filters_only_rows(self):
+        app = Application(self.root/'phase-scope-app',None)
+        self.addCleanup(app.jobs.shutdown)
+        phases = app.store.setup(DAY)['phases']
+        app.store.add_phase(DAY, {'name':'阶段二','started':DAY+'T10:00:00',
+                                  'pick_method':'双臂直抓','place_method':'侧推式放'})
+        app.store.add_phase(DAY, {'name':'阶段三','started':DAY+'T11:00:00',
+                                  'pick_method':'双臂直抓','place_method':'侧推式放'})
+        phases = app.store.setup(DAY)['phases']
+        for index, phase in enumerate(phases):
+            app.store.save(self.form(f'{9+index:02}:00:00','05',phase_id=phase['id'],
+                                     outcome='放置成功' if index != 1 else '放置失败',
+                                     quality='到位' if index != 1 else '未到位'))
+
+        all_state = app.get('/api/state',{'day':DAY,'phase_scope':'all'})
+        one_state = app.get('/api/state',{'day':DAY,'phase_scope':'single','phase_start_id':str(phases[1]['id'])})
+        range_state = app.get('/api/state',{'day':DAY,'phase_scope':'range',
+                                            'phase_start_id':str(phases[0]['id']),
+                                            'phase_end_id':str(phases[1]['id']),
+                                            'mode':'放置失败'})
+        self.assertEqual((all_state['scope_totals']['总记录'],len(all_state['rows'])),(3,3))
+        self.assertEqual((one_state['scope_totals']['总记录'],len(one_state['rows'])),(1,1))
+        self.assertEqual((range_state['scope_totals']['总记录'],len(range_state['rows'])),(2,1))
+        self.assertEqual(range_state['all_totals']['总记录'],3)
 
     def test_field_confirmation_and_link(self):
         self.fixture(TASK5,'05'); self.fixture(TASK9,'09')
@@ -514,6 +564,40 @@ class Verification(unittest.TestCase):
 
         isolated_later = synced(3,'2-1-2','2-2-1')
         self.assertEqual(self.store.preview_methods(DAY, isolated_later)['place']['method'],'侧推式放')
+
+    def test_custom_phase_edit_preserves_records_and_delete_reassigns_them(self):
+        default = self.store.setup(DAY)['phases'][0]
+        self.store.add_phase(DAY, {'name':'旧阶段名','started':DAY+'T10:00:00',
+                                   'pick_method':'双臂直抓','place_method':'侧推式放'})
+        phase = self.store.setup(DAY)['phases'][-1]
+        rid = self.store.save(self.form('10:01:00','05',phase_id=phase['id']))
+
+        self.store.update_phase(DAY, {'phase_id':phase['id'],'name':'修正后的阶段名',
+                                      'started':DAY+'T10:00:00','pick_method':'侧拉式抓',
+                                      'place_method':'双臂直放','conditions':'版本已修正',
+                                      'tray_rows':'2','tray_cols':'4'})
+        row, = self.store.rows(DAY)
+        self.assertEqual((row['id'],row['phase_id'],row['phase']), (rid,phase['id'],'修正后的阶段名'))
+        self.assertEqual((row['pick_method'],row['place_method']), ('双臂直抓','侧推式放'))
+        updated = self.store.setup(DAY)['phases'][-1]
+        self.assertEqual((updated['conditions'],updated['tray_rows'],updated['tray_cols'],updated['record_count']),
+                         ('版本已修正',2,4,1))
+
+        with self.assertRaisesRegex(ValueError,'请选择其他阶段接收这些记录'):
+            self.store.delete_phase(DAY,phase['id'])
+        result = self.store.delete_phase(DAY,phase['id'],default['id'])
+        self.assertEqual(result, {'deleted':True,'reassigned':1})
+        row, = self.store.rows(DAY)
+        self.assertEqual((row['id'],row['phase_id'],row['phase']), (rid,default['id'],'默认阶段'))
+
+    def test_unused_custom_phase_can_be_deleted_but_default_is_protected(self):
+        default = self.store.setup(DAY)['phases'][0]
+        self.store.add_phase(DAY, {'name':'待删除阶段','started':DAY+'T10:00:00',
+                                   'pick_method':'双臂直抓','place_method':'侧推式放'})
+        phase = self.store.setup(DAY)['phases'][-1]
+        self.assertEqual(self.store.delete_phase(DAY,phase['id']), {'deleted':True,'reassigned':0})
+        with self.assertRaisesRegex(ValueError,'默认阶段不能删除'):
+            self.store.delete_phase(DAY,default['id'])
 
     def test_method_suggestions_use_stage_dimensions_and_restart_repeated_routes(self):
         phase_args = {'name':'按轮码放','started':DAY+'T09:59:00','pick_method':'双臂直抓',

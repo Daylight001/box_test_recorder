@@ -39,6 +39,13 @@ const usageLabels = {formal:'正式测试', debug:'调试', legacy:'历史排除
 const directionLabel = value => ({'前':'向前','后':'向后','左':'向左','右':'向右'}[value] || value || '');
 const recordIssueLabel = row => [row.issue, row.direction ? directionLabel(row.direction) : ''].filter(Boolean).join(' · ');
 const filters = () => Object.fromEntries([...document.querySelectorAll('.filter')].filter(el=>el.value).map(el=>[el.id,el.value]));
+const phaseFilters = () => {
+  const mode = $('phase_scope').value;
+  if (mode==='single') return {phase_scope:mode,phase_start_id:$('phase_single_id').value};
+  if (mode==='range') return {phase_scope:mode,phase_start_id:$('phase_start_id').value,phase_end_id:$('phase_end_id').value};
+  return {phase_scope:'all'};
+};
+const currentQuery = () => ({...filters(),...phaseFilters()});
 const day = () => $('day').value;
 const params = extra => new URLSearchParams({day:day(), ...extra});
 const localTimestamp = () => { const date = new Date(); return new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,19); };
@@ -92,7 +99,7 @@ const chosenSources = new Set();
 
 function showView(view) {
   viewName = view;
-  for (const id of ['daybar','kpis','main-filters']) $(id).hidden = view==='exports';
+  for (const id of ['daybar','kpis','main-filters','kpi-scope-note']) $(id).hidden = view==='exports';
   for (const tab of document.querySelectorAll('.tab')) {
     const active = tab.dataset.view === view;
     tab.classList.toggle('active',active);
@@ -105,6 +112,9 @@ function showView(view) {
 
 function render() {
   const opt = state.options;
+  const scopeMode = $('phase_scope').value || 'all';
+  const previousStart = scopeMode==='single' ? $('phase_single_id').value : $('phase_start_id').value;
+  const previousEnd = $('phase_end_id').value;
   $('day-info').textContent = state.phases.at(-1).name;
   $('robot-info').textContent = shared ? state.robot : state.replay ? '本地历史回放' : `机器人 ${state.robot}`;
   if (shared) {
@@ -125,19 +135,21 @@ function render() {
     $('remote-day-options').innerHTML = options([], '选择机器人日期');
   }
   $('record_usage').disabled = !opt.record_usage;
-  const rate = state.all_totals['到位率'].split(' · ')[1];
+  const scopeTotals = state.scope_totals || state.all_totals;
+  const rate = scopeTotals['到位率'].split(' · ')[1];
+  $('kpi-scope-note').textContent = `统计范围：${state.stage_scope_label || '全部阶段'}；下方其他筛选只影响测试明细。`;
   $('kpis').innerHTML = `<div class="kpi lead"><span>正式测试放置到位率</span><strong>${html(rate)}</strong><small title="只算正式测试中已判定到位或未到位的记录">到位 ÷（到位＋未到位）</small></div>`
     + ['总记录','纳入统计','不计入统计','待确认','放置成功','放置失败',
       opt.record_usage ? '执行异常合计' : '执行异常'].map(key=>{
       if (key==='不计入统计') {
-        const stats = state.all_totals;
+        const stats = scopeTotals;
         const breakdown = opt.record_usage
           ? ` title="${html(`调试 ${stats['调试记录']} 条 · 历史排除待核实 ${stats['历史排除']} 条`)}"` : '';
         return `<div class="kpi"${breakdown}><span>未纳入正式统计</span><strong>${html(stats[key])}</strong></div>`;
       }
-      return `<div class="kpi"><span>${html(key==='纳入统计' ? '正式测试记录' : outcomeLabel(key))}</span><strong>${html(state.all_totals[key])}</strong></div>`;
+      return `<div class="kpi"><span>${html(key==='纳入统计' ? '正式测试记录' : outcomeLabel(key))}</span><strong>${html(scopeTotals[key])}</strong></div>`;
     }).join('');
-  $('record-count').textContent = `显示 ${state.rows.length} / ${state.all_totals['总记录']} 条`;
+  $('record-count').textContent = `显示 ${state.rows.length} / ${scopeTotals['总记录']} 条`;
   selectOptions($('mode'),opt.modes.filter(mode=>mode!=='放置错误').map(mode=>[mode,outcomeLabel(mode)]),'全部');
   selectOptions($('task_number'),[...opt.task_numbers,['__empty__','未填写']],'全部');
   selectOptions($('route'),opt.routes,'全部');
@@ -145,7 +157,14 @@ function render() {
   selectOptions($('issue'),[...new Set([...opt.failure_reasons,...opt.issues]),['__empty__','未填写']],'全部');
   selectOptions($('pick_method'),[...state.methods.pick_method,['__empty__','未填写']],'全部');
   selectOptions($('place_method'),[...state.methods.place_method,['__empty__','未填写']],'全部');
-  selectOptions($('phase_id'),state.phases.map(x=>[x.id,x.name]),'全部');
+  const phaseOptions = state.phases.map(x=>[x.id,`${x.started.slice(11,19)} · ${x.name}`]);
+  selectOptions($('phase_single_id'),phaseOptions,null,previousStart || state.phases[0]?.id);
+  selectOptions($('phase_start_id'),phaseOptions,null,previousStart || state.phases[0]?.id);
+  selectOptions($('phase_end_id'),phaseOptions,null,previousEnd || state.phases.at(-1)?.id);
+  $('phase_scope').value = scopeMode;
+  $('phase-single-wrap').hidden = scopeMode!=='single';
+  $('phase-start-wrap').hidden = scopeMode!=='range';
+  $('phase-end-wrap').hidden = scopeMode!=='range';
   if (!$('destination').value) $('destination').value = state.directory;
   $('empty-records').hidden = Boolean(state.rows.length);
   const palletflow = state.connection.data_format === 'palletflow';
@@ -182,9 +201,9 @@ function renderGroups() {
 async function load() {
   if (!day()) return;
   const version = ++loadVersion;
-  const path = `/api/state?${params(filters())}`;
+  const path = `/api/state?${params(currentQuery())}`;
   const next = await api(path);
-  if (version!==loadVersion || path !== `/api/state?${params(filters())}`) return;
+  if (version!==loadVersion || path !== `/api/state?${params(currentQuery())}`) return;
   const switched = next.server_robot && state && state.profile!==next.profile;
   state = next;
   if (switched) {
@@ -200,9 +219,14 @@ function groupedFilter(index) {
   const group = state.groups.filter(g=>g.dimension===$('dimension').value)[index];
   $('record_usage').value = 'formal';
   for (const [key,value] of Object.entries(group.values)) {
-    const filter = $(key === 'phase' ? 'phase_id' : key);
+    const filter = $(key === 'phase' ? 'phase_single_id' : key);
     if (!filter) continue;
-    filter.value = key === 'phase' ? (state.phases.find(p=>p.name===value)?.id ?? '') : value;
+    if (key==='phase') {
+      $('phase_scope').value = 'single';
+      filter.value = state.phases.find(p=>p.name===value)?.id ?? '';
+      continue;
+    }
+    filter.value = value;
   }
 }
 
@@ -844,8 +868,21 @@ function reportFilters() {
   const source = $('delivery-source').value;
   const query = scope==='errors' ? {mode:'放置错误'} : scope==='anomalies' ? {mode:'执行异常'}
     : scope==='filtered' && !source ? filters() : {};
+  if (scope==='filtered' && !source && $('phase_scope').value!=='all') {
+    const selection = phaseFilters();
+    if (selection.phase_scope==='single') query.phase_id = selection.phase_start_id;
+    else {
+      const first = state.phases.findIndex(p=>String(p.id)===selection.phase_start_id);
+      const last = state.phases.findIndex(p=>String(p.id)===selection.phase_end_id);
+      if (first < 0 || last < first) throw new Error('请先选择正确的阶段区间');
+      query.phase_ids = state.phases.slice(first,last+1).map(p=>p.id).join(',');
+    }
+  }
   if ($('report-omit-debug').checked) query.omit_debug = '1';
-  if (source || $('report-day').value!==day() || $('report-end').value!==day()) delete query.phase_id;
+  if (source || $('report-day').value!==day() || $('report-end').value!==day()) {
+    delete query.phase_id;
+    delete query.phase_ids;
+  }
   return query;
 }
 
@@ -989,29 +1026,88 @@ async function finishDelivery() {
   notice(`导入完成：新增 ${r.new} 条，重复 ${r.duplicates} 条，冲突 ${r.conflicts} 条未覆盖。`,false,'delivery-import-note');
 }
 
-function openPeriod() {
+function initialSlotsText(slots, phase) {
+  if (!Array.isArray(slots) || !slots.length) return '空盘';
+  const rows = Number(phase.tray_rows) || 3;
+  const cols = Number(phase.tray_cols) || 3;
+  const layers = Math.max(...slots.map(slot=>Number(String(slot).split('-').at(-1)) || 0));
+  const full = new Set(slots).size === rows * cols * layers
+    && Array.from({length:rows},(_,r)=>r+1).every(row=>Array.from({length:cols},(_,c)=>c+1)
+      .every(col=>Array.from({length:layers},(_,z)=>z+1).every(layer=>slots.includes(`${row}-${col}-${layer}`))));
+  return full ? `${rows}×${cols}×${layers}` : slots.join(', ');
+}
+
+function openPeriod(phase=null) {
   const form = $('period-form');
   form.reset();
   const lastPhase = state.phases.at(-1);
+  form.elements.phase_id.value = phase?.id || '';
   form.elements.tray_rows.value = lastPhase.tray_rows ?? 3;
   form.elements.tray_cols.value = lastPhase.tray_cols ?? 3;
-  form.elements.initial_pick.dataset.suggested = form.elements.initial_pick.value;
-  renderInitialSlots();
-  $('period-title').textContent = '新建测试阶段';
+  form.elements.initial_pick.dataset.suggested = phase ? '__preserve_existing_layout__' : form.elements.initial_pick.value;
+  $('phase-edit-note').hidden = !phase;
+  $('phase-save').textContent = phase ? '保存修改' : '保存';
+  $('period-title').textContent = phase ? '编辑测试阶段' : '新建测试阶段';
   $('pick-methods').innerHTML = options([...new Set([...state.options.picks,...state.methods.pick_method])]);
   $('place-methods').innerHTML = options([...new Set([...state.options.places,...state.methods.place_method])]);
-  form.elements.started.value = day()===state.now.slice(0,10) ? localTimestamp() : `${day()}T12:00:00`;
-  form.elements.pick_method.value = lastPhase.pick_method;
-  form.elements.place_method.value = lastPhase.place_method;
+  form.elements.started.value = phase ? phase.started.slice(0,19)
+    : day()===state.now.slice(0,10) ? localTimestamp() : `${day()}T12:00:00`;
+  form.elements.name.value = phase?.name || '';
+  form.elements.pick_method.value = phase?.pick_method || lastPhase.pick_method;
+  form.elements.place_method.value = phase?.place_method || lastPhase.place_method;
+  form.elements.conditions.value = phase?.conditions || '';
+  form.elements.tray_rows.value = phase?.tray_rows ?? lastPhase.tray_rows ?? 3;
+  form.elements.tray_cols.value = phase?.tray_cols ?? lastPhase.tray_cols ?? 3;
+  let layout = {};
+  try { layout = phase?.initial_slots ? JSON.parse(phase.initial_slots) : {}; } catch {}
+  form.elements.infer_methods.checked = Boolean(phase?.initial_slots);
+  form.elements.initial_pick.value = phase ? initialSlotsText(layout.pick,phase) : '3×3×4';
+  form.elements.initial_place.value = phase ? initialSlotsText(layout.place,phase) : '空盘';
+  if (phase) {
+    form.elements.initial_pick.dataset.suggested = '__preserve_existing_layout__';
+  }
+  renderInitialSlots();
   notice('',false,'period-notice');
   $('period-dialog').showModal();
+}
+
+function renderPhaseHelp() {
+  $('phase-help-list').innerHTML = state.phases.map((phase,index)=>`<div>
+    <time>${html(phase.started.slice(11,19))}</time>
+    <div><strong>${html(phase.name)}</strong><small>${html(phase.pick_method)} / ${html(phase.place_method)} · ${html(phase.tray_rows ?? 3)} 行 × ${html(phase.tray_cols ?? 3)} 列</small>
+      <small>${html(phase.record_count || 0)} 条关联记录${phase.conditions?` · ${html(phase.conditions)}`:''}</small></div>
+    <div class="phase-actions">${index===0?'<span class="muted">默认阶段</span>':`<button type="button" data-phase-action="edit" data-phase-id="${phase.id}">编辑</button><button type="button" class="phase-delete" data-phase-action="delete" data-phase-id="${phase.id}">删除</button>`}</div>
+  </div>`).join('');
+  notice('',false,'phase-help-notice');
+}
+
+async function deletePhase(phase) {
+  if (Number(phase.record_count) > 0) {
+    const form = $('phase-delete-form');
+    form.reset();
+    form.elements.phase_id.value = phase.id;
+    const other = state.phases.filter(item=>item.id!==phase.id);
+    selectOptions(form.elements.replacement_phase_id,other.map(item=>[item.id,item.name]),null,
+      other[Math.max(0,state.phases.findIndex(item=>item.id===phase.id)-1)]?.id);
+    $('phase-delete-summary').textContent = `「${phase.name}」已关联 ${phase.record_count} 条记录。选择目标阶段后删除原阶段，记录和照片都会保留。`;
+    notice('',false,'phase-delete-notice');
+    $('phase-delete-dialog').showModal();
+    return;
+  }
+  if (!window.confirm(`确定删除阶段「${phase.name}」吗？此阶段没有关联测试记录。`)) return;
+  await api('/api/period/delete',{day:day(),profile:state.profile,phase_id:phase.id});
+  await load();
+  renderPhaseHelp();
+  notice('阶段已删除。',false,'phase-help-notice');
 }
 
 for (const tab of document.querySelectorAll('.tab')) tab.onclick = ()=>showView(tab.dataset.view);
 for (const button of document.querySelectorAll('[data-close]')) button.onclick = ()=>$(button.dataset.close).close();
 for (const field of document.querySelectorAll('.filter')) field.onchange = guard(load);
-$('clear-filters').onclick = guard(async()=>{ document.querySelectorAll('.filter').forEach(el=>el.value=''); await load(); });
-$('day').onchange = guard(async()=>{ $('phase_id').value=''; lastSync=null; syncRevision=null; await load();
+$('phase_scope').onchange = guard(load);
+for (const id of ['phase_single_id','phase_start_id','phase_end_id']) $(id).onchange = guard(load);
+$('clear-filters').onclick = guard(async()=>{ document.querySelectorAll('.filter').forEach(el=>el.value=''); $('phase_scope').value='all'; await load(); });
+$('day').onchange = guard(async()=>{ $('phase_scope').value='all'; lastSync=null; syncRevision=null; await load();
   if (state.server_robot) { if (state.connection.selected) await api('/api/scan',{day:day()}); }
   else if (!shared && $('auto-scan').checked) await scanDay();
   else if (!shared) syncStatus('点击手动刷新读取所选日期'); });
@@ -1102,7 +1198,7 @@ $('dimension').onchange = renderGroups;
 $('groups').onclick = guard(async event=>{ const group=event.target.closest('[data-group]'); if (group) { groupedFilter(Number(group.dataset.group)); await load(); showView('records'); } });
 $('records').onclick = guard(async event=>{ const row=event.target.closest('[data-record]'); if (row) await openRecord(Number(row.dataset.record)); });
 $('new-record').onclick = guard(()=>openRecord(null));
-$('new-phase').onclick = openPeriod;
+$('new-phase').onclick = ()=>openPeriod();
 $('scan').onclick = guard(()=>scanDay(true));
 $('auto-scan').onchange = guard(async()=>{
   sessionStorage.setItem('box-auto-sync',$('auto-scan').checked ? 'on' : 'off');
@@ -1175,9 +1271,31 @@ $('delivery-file').onchange = guard(inspectDelivery,'delivery-import-note');
 $('delivery-review').onclose = guard(finishDelivery,'delivery-import-note');
 $('raw-download').ontoggle = () => { placeJobbar(); if ($('raw-download').open && !catalog && (state?.replay || state?.ssh_configured || (state?.server_robot && state.connection.selected))) void loadCatalog(); };
 $('phase-help').onclick = ()=>{
-  $('phase-help-list').innerHTML = state.phases.map(phase=>`<div><time>${html(phase.started.slice(11,19))}</time><div><strong>${html(phase.name)}</strong><small>${html(phase.pick_method)} / ${html(phase.place_method)} · ${html(phase.tray_rows ?? 3)} 行 × ${html(phase.tray_cols ?? 3)} 列</small>${phase.conditions?`<small>${html(phase.conditions)}</small>`:''}</div></div>`).join('');
+  renderPhaseHelp();
   $('phase-help-dialog').showModal();
 };
+$('phase-help-list').onclick = guard(async event=>{
+  const button = event.target.closest('button[data-phase-action]');
+  if (!button) return;
+  const phase = state.phases.find(item=>String(item.id)===button.dataset.phaseId);
+  if (!phase || phase===state.phases[0]) return;
+  if (button.dataset.phaseAction==='edit') {
+    $('phase-help-dialog').close();
+    openPeriod(phase);
+  } else if (button.dataset.phaseAction==='delete') {
+    await deletePhase(phase);
+  }
+},'phase-help-notice');
+$('phase-delete-form').onsubmit = guard(async event=>{
+  event.preventDefault();
+  const form = event.target;
+  const result = await api('/api/period/delete',{day:day(),profile:state.profile,
+    phase_id:form.elements.phase_id.value,replacement_phase_id:form.elements.replacement_phase_id.value});
+  $('phase-delete-dialog').close();
+  await load();
+  renderPhaseHelp();
+  notice(`阶段已删除，${result.reassigned} 条记录已转入所选阶段；记录和照片保留。`,false,'phase-help-notice');
+},'phase-delete-notice');
 $('jobbar').onclick = guard(async event=>{
   const button = event.target.closest('button[data-job]');
   if (!button || jobRequestPending) return;
@@ -1277,7 +1395,9 @@ for (const key of ['infer_methods','tray_rows','tray_cols']) {
 }
 $('period-form').onsubmit = guard(async event=>{
   event.preventDefault();
-  await api('/api/period',{day:day(),profile:state.profile,...Object.fromEntries(new FormData(event.target))});
+  const values = Object.fromEntries(new FormData(event.target));
+  const path = values.phase_id ? '/api/period/update' : '/api/period';
+  await api(path,{day:day(),profile:state.profile,...values});
   $('period-dialog').close(); await load();
 },'period-notice');
 fields('phase_id').onchange = fields('place_slot').onchange = fields('occurred').onchange = ()=>{

@@ -55,6 +55,8 @@ p { margin: 6px 0; }
 .kpi strong { display: block; font-size: 25px; font-variant-numeric: tabular-nums; line-height: 1.15; }
 .kpi.lead { background: #e1ecf8; border-left: 3px solid var(--blue); }
 .kpi.lead strong { color: #164c88; }
+.scope-summary { margin: 9px 2px 0; color: var(--muted); font-size: 12px; }
+.filterbar #phase-single-wrap, .filterbar #phase-start-wrap, .filterbar #phase-end-wrap { min-width: 145px; }
 .kpi.lead small { font-size: 11px; line-height: 16px; color: var(--muted); }
 .filterbar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; margin-bottom: 12px; }
 .filterbar label { flex: 1 1 110px; min-width: 90px; }
@@ -239,8 +241,12 @@ dialog:has(.compact) { width: min(530px, calc(100% - 28px)); }
 .folder-list { display: grid; gap: 4px; max-height: 320px; overflow: auto; }
 .folder-list button { text-align: left; overflow-wrap: anywhere; white-space: normal; }
 .phase-guide { display: grid; gap: 7px; }
-.phase-guide > div { display: grid; grid-template-columns: 80px 1fr; gap: 8px; background: #f1f6fb; padding: 8px; border-radius: 5px; }
+.phase-guide > div { display: grid; grid-template-columns: 80px minmax(0,1fr) auto; align-items: center; gap: 8px; background: #f1f6fb; padding: 8px; border-radius: 5px; }
 .phase-guide small { display: block; }
+.phase-actions { display: flex; align-items: center; gap: 6px; }
+.phase-actions button { padding: 5px 9px; }
+.phase-actions .phase-delete { color: #9a2d2d; border-color: #d9aaaa; }
+@media (max-width: 575px) { .phase-guide > div { grid-template-columns: 1fr; } .phase-actions { justify-content: flex-end; } }
 @media (max-width: 575px) { .archive-date { grid-template-columns: repeat(2,minmax(0,1fr)); } .archive-date button { grid-column: 1/-1; } .delivery-footer { flex-wrap: wrap; } .delivery-footer .path-field { flex-basis: 100%; } }
 
 .scope-picker input[type="radio"], .raw-type-picker input[type="radio"], .raw-type-grid input[type="checkbox"], .format-picker input[type="radio"], .format-picker input[type="checkbox"] { width: auto; min-width: auto; flex: 0 0 auto; margin: 0 3px 0 0; accent-color: var(--blue); }

@@ -28,6 +28,7 @@
   </section>
   <aside id="jobbar" aria-label="下载与读图任务" hidden></aside>
   <div id="notice" class="notice" aria-live="polite" hidden></div>
+  <p id="kpi-scope-note" class="scope-summary" aria-live="polite"></p>
   <section class="kpis" aria-label="当天测试概况" id="kpis"></section>
   <section id="main-filters" class="filterbar" aria-label="记录筛选">
     <label>记录用途<select id="record_usage" class="filter"><option value="">全部</option><option value="formal">正式测试</option><option value="debug">调试</option><option value="legacy">历史排除，待核实</option></select></label>
@@ -36,7 +37,10 @@
     <label>取放路线<select id="route" class="filter"></select></label>
     <label>箱色<select id="color" class="filter"></select></label>
     <label>失败原因／异常类型<select id="issue" class="filter"></select></label>
-    <label>阶段<select id="phase_id" class="filter"></select></label>
+    <label>阶段范围<select id="phase_scope"><option value="all">全部阶段</option><option value="single">单个阶段</option><option value="range">阶段区间</option></select></label>
+    <label id="phase-single-wrap" hidden>选择阶段<select id="phase_single_id"></select></label>
+    <label id="phase-start-wrap" hidden>起始阶段<select id="phase_start_id"></select></label>
+    <label id="phase-end-wrap" hidden>结束阶段<select id="phase_end_id"></select></label>
     <label>拆垛方式<select id="pick_method" class="filter"></select></label>
     <label>码垛方式<select id="place_method" class="filter"></select></label>
     <button id="clear-filters">清除筛选</button>
@@ -166,10 +170,20 @@
 </div></dialog>
 <dialog id="phase-help-dialog" aria-labelledby="phase-help-heading"><div class="dialog-body compact">
   <div class="dialog-head"><h2 id="phase-help-heading">测试阶段</h2><button type="button" class="close" data-close="phase-help-dialog" aria-label="关闭">×</button></div>
-  <p>阶段用于在同一天内区分测试条件。新入库记录按记录时间选择当时已生效的阶段，并带出默认拆码方式。可以按阶段筛选和汇总，也能在单条记录里调整。</p>
+  <p>阶段用于在同一天内区分测试条件。新入库记录按记录时间选择当时已生效的阶段，并带出默认拆码方式。自建阶段可以编辑或删除；删除已关联记录的阶段时，需要先选择这些记录转入的阶段。</p>
   <div id="phase-help-list" class="phase-guide"></div>
+  <div id="phase-help-notice" class="notice" hidden aria-live="polite"></div>
   <div class="dialog-footer actions"><button data-close="phase-help-dialog">关闭</button></div>
 </div></dialog>
+<dialog id="phase-delete-dialog" aria-labelledby="phase-delete-heading"><form id="phase-delete-form" class="dialog-body compact">
+  <div class="dialog-head"><h2 id="phase-delete-heading">删除测试阶段</h2><button type="button" class="close" data-close="phase-delete-dialog" aria-label="关闭">×</button></div>
+  <p id="phase-delete-summary" class="muted"></p>
+  <input type="hidden" name="phase_id">
+  <label>删除后将这些记录转入<select name="replacement_phase_id" required></select></label>
+  <p class="muted">原测试记录和照片会保留，只调整记录所属阶段。</p>
+  <div id="phase-delete-notice" class="notice" hidden aria-live="polite"></div>
+  <div class="dialog-footer actions"><button type="button" data-close="phase-delete-dialog">取消</button><button class="primary" type="submit">转移记录并删除阶段</button></div>
+</form></dialog>
 <dialog id="edit-dialog"><form id="editor" class="dialog-body">
   <div class="dialog-head"><div><h2 id="edit-title"></h2><small id="record-editor-audit" class="muted" hidden></small><small id="machine-meta" class="muted machine-meta"></small></div><button type="button" class="close" data-close="edit-dialog" aria-label="关闭">×</button></div>
   <details id="machine-log" class="machine-log muted" hidden>
@@ -249,6 +263,8 @@
 <dialog id="period-dialog"><form id="period-form" class="dialog-body compact">
   <div class="dialog-head"><h2 id="period-title"></h2><button type="button" class="close" data-close="period-dialog" aria-label="关闭">×</button></div>
   <p class="muted">换拆码方式、调整参数或切换代码版本时，可以新建阶段，方便分组比较。生效时间后的新记录会带上本阶段的默认方式，已录入的记录保留原来的阶段。测试条件相同可继续使用默认阶段。</p>
+  <p id="phase-edit-note" class="muted" hidden>修改阶段名称会更新关联记录显示的阶段名；修改生效时间不会自动调整已有记录的阶段归属。</p>
+  <input type="hidden" name="phase_id">
   <label>名称<input name="name" required maxlength="80" placeholder="例如 16:30 起改用侧推式放"></label><label>生效时间<input type="datetime-local" name="started" step="1" required></label>
   <div id="phase-fields" class="phase-fields"><label>默认拆垛方式<input name="pick_method" list="pick-methods"><datalist id="pick-methods"></datalist></label><label>默认码垛方式<input name="place_method" list="place-methods"><datalist id="place-methods"></datalist></label><label>参数／代码版本／测试条件<textarea name="conditions" rows="3"></textarea></label></div>
   <fieldset>
@@ -265,7 +281,7 @@
     <label>码垛托盘初始箱位<input name="initial_place" value="空盘"></label>
     <small>确认后再保存。满盘填行×列×层，空盘填「空盘」，部分有箱时列出有箱格位，可用逗号或空格分隔。重摆托盘后请新建测试阶段。</small>
   </div>
-  <div id="period-notice" class="notice" hidden aria-live="polite"></div><div class="dialog-footer actions"><button class="primary" type="submit">保存</button></div>
+  <div id="period-notice" class="notice" hidden aria-live="polite"></div><div class="dialog-footer actions"><button class="primary" id="phase-save" type="submit">保存</button></div>
 </form></dialog>
 </body>
 </html>

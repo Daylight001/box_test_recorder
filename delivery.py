@@ -59,7 +59,7 @@ def dates(query):
 def selection(store, query):
     days = dates(query)
     filters = {k:v for k,v in query.items() if k in FILTERS}
-    if len(days) > 1 and 'phase_id' in filters:
+    if len(days) > 1 and any(key in filters for key in ('phase_id','phase_ids')):
         raise ValueError('阶段筛选只能用于单天导出')
     rows = [r for day in days for r in filtered(store.rows(day), filters)]
     return days, filters, rows

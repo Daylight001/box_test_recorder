@@ -24,7 +24,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from connections import ConnectionSettings, Endpoint
 from model import (DIRECTIONS, FAILURE_REASONS, FILTERS, ISSUES, MODES, OUTCOMES, PICK_METHODS, PLACE_METHODS,
-                   RecordConflict, Store, candidates, capture_time, day_string, filtered, is_error, metrics, now, route_label, summaries)
+                   RecordConflict, Store, candidates, capture_time, day_string, filtered, is_error, metrics, now,
+                   phase_scope, route_label, summaries)
 from reports import BASE_MIME, build_export
 import palletflow
 from delivery import MAX_UPLOAD, Deliveries, delivery_evidence, package, selection
@@ -225,7 +226,12 @@ class Application:
         if path == '/api/state':
             periods = self.store.setup(day)
             rows = self.store.rows(day)
-            selected = filtered(rows, query)
+            stage_rows, stage_scope_label = phase_scope(
+                rows, periods['phases'], query.get('phase_scope') or ('single' if query.get('phase_id') else 'all'),
+                query.get('phase_start_id') or query.get('phase_id',''), query.get('phase_end_id', ''))
+            other_filters = {key:value for key,value in query.items()
+                             if key not in ('phase_scope','phase_start_id','phase_end_id','phase_id')}
+            selected = filtered(stage_rows, other_filters)
             return {'day':day,'now':now(),'robot':self.connection.endpoint.host,'replay':bool(self.replay),'ssh_configured':self.connection.password is not None,
                     'connection':self.connection.public(), 'profile':self.connection.endpoint.key,
                     'directory':str(default_download_dir()), 'options':{
@@ -234,7 +240,8 @@ class Application:
                         'issues':ISSUES,'failure_reasons':FAILURE_REASONS,'directions':DIRECTIONS,'modes':MODES,
                         'task_numbers':sorted({r['task_number'] for r in rows if r['task_number']}),
                         'routes':sorted({route_label(r) for r in rows})}, **periods,
-                    'all_totals':metrics(rows),'stats':metrics(selected),'groups':summaries(selected),'rows':selected,
+                    'all_totals':metrics(rows),'scope_totals':metrics(stage_rows),'stage_scope_label':stage_scope_label,
+                    'stats':metrics(selected),'groups':summaries(selected),'rows':selected,
                     'methods':{k:sorted({r[k] for r in rows if r[k]} | {p[k] for p in periods['phases']})
                                for k in ('pick_method','place_method')}}
         if path == '/api/jobs':
@@ -358,6 +365,11 @@ class Application:
         if path == '/api/period':
             self.store.add_phase(day,payload)
             return {'saved':True}
+        if path == '/api/period/update':
+            self.store.update_phase(day,payload)
+            return {'saved':True}
+        if path == '/api/period/delete':
+            return self.store.delete_phase(day,payload.get('phase_id'),payload.get('replacement_phase_id'))
         if path == '/api/save':
             return {'id':self.store.save(payload,int(payload['id']) if payload.get('id') else None, actor=actor)}
         if path == '/api/link':

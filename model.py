@@ -446,10 +446,67 @@ class Store:
                          'VALUES (?,?,?,?,?,?,?,?,?)', (day, name, pick, place, str(payload.get('conditions', ''))[:2000],
                          start, initial_slots, tray_rows, tray_cols))
 
+    def update_phase(self, day, payload):
+        day = day_string(day)
+        phase_id = int(payload.get('phase_id') or 0)
+        start = timestamp(payload.get('started') or now())
+        if start[:10] != day:
+            raise ValueError('阶段生效时间须属于所选日期')
+        name = str(payload.get('name', '')).strip()[:80]
+        if not name:
+            raise ValueError('请填写名称')
+        pick = str(payload.get('pick_method', '')).strip()[:80]
+        place = str(payload.get('place_method', '')).strip()[:80]
+        if not pick or not place:
+            raise ValueError('请填写本阶段的拆垛和码垛方式')
+        tray_rows, tray_cols = (tray_dimension(payload, key) for key in ('tray_rows', 'tray_cols'))
+        initial_slots = ''
+        if payload.get('infer_methods') == 'on':
+            layout = {side: initial_occupancy(payload.get(f'initial_{side}', '')) for side in ('pick', 'place')}
+            for slot in (*layout['pick'], *layout['place']):
+                row, col, _ = map(int, slot.split('-'))
+                if row > tray_rows or col > tray_cols:
+                    raise ValueError(f'初始箱位 {slot} 超出托盘每层 {tray_rows} 行 × {tray_cols} 列')
+            initial_slots = json.dumps(layout)
+        with self.connect(write=True) as conn:
+            phases = conn.execute('SELECT id FROM phases WHERE day=? ORDER BY started,id', (day,)).fetchall()
+            if not phases or int(phases[0]['id']) == phase_id:
+                raise ValueError('默认阶段不支持编辑')
+            exists = conn.execute('SELECT 1 FROM phases WHERE day=? AND id=?', (day, phase_id)).fetchone()
+            if not exists:
+                raise ValueError('找不到要编辑的阶段，请刷新后重试')
+            conn.execute('UPDATE phases SET name=?,pick_method=?,place_method=?,conditions=?,started=?,initial_slots=?,tray_rows=?,tray_cols=? '
+                         'WHERE day=? AND id=?',
+                         (name, pick, place, str(payload.get('conditions', ''))[:2000], start, initial_slots,
+                          tray_rows, tray_cols, day, phase_id))
+
+    def delete_phase(self, day, phase_id, replacement_phase_id=None):
+        day = day_string(day)
+        phase_id = int(phase_id or 0)
+        with self.connect(write=True) as conn:
+            phases = conn.execute('SELECT id FROM phases WHERE day=? ORDER BY started,id', (day,)).fetchall()
+            if not phases or int(phases[0]['id']) == phase_id:
+                raise ValueError('默认阶段不能删除')
+            phase = conn.execute('SELECT id FROM phases WHERE day=? AND id=?', (day, phase_id)).fetchone()
+            if not phase:
+                raise ValueError('找不到要删除的阶段，请刷新后重试')
+            count, = conn.execute('SELECT COUNT(*) FROM records WHERE day=? AND phase_id=?', (day, phase_id)).fetchone()
+            replacement_id = int(replacement_phase_id or 0)
+            if count:
+                replacement = conn.execute('SELECT id FROM phases WHERE day=? AND id=?', (day, replacement_id)).fetchone()
+                if not replacement or replacement_id == phase_id:
+                    raise ValueError(f'该阶段已有 {count} 条记录，请选择其他阶段接收这些记录后再删除')
+                conn.execute('UPDATE records SET phase_id=? WHERE day=? AND phase_id=?',
+                             (replacement_id, day, phase_id))
+            conn.execute('DELETE FROM phases WHERE day=? AND id=?', (day, phase_id))
+            return {'deleted': True, 'reassigned': count}
+
     def setup(self, day):
         with self.connect(write=True) as conn:
             self._setup(conn, day)
-            return {'phases': [dict(x) for x in conn.execute('SELECT * FROM phases WHERE day=? ORDER BY started,id', (day,))]}
+            return {'phases': [dict(x) for x in conn.execute(
+                'SELECT p.*, (SELECT COUNT(*) FROM records r WHERE r.day=p.day AND r.phase_id=p.id) AS record_count '
+                'FROM phases p WHERE p.day=? ORDER BY p.started,p.id', (day,))]}
 
     def ingest(self, day, sources):
         added = updated = 0
@@ -748,7 +805,7 @@ def record_usage(row):
     return 'debug' if row['debug_confirmed'] else 'legacy'
 
 
-FILTERS = ('task_number', 'color', 'phase_id', 'issue', 'pick_method', 'place_method', 'route',
+FILTERS = ('task_number', 'color', 'phase_id', 'phase_ids', 'issue', 'pick_method', 'place_method', 'route',
            'excluded', 'record_usage', 'omit_debug', 'mode')
 MODES = ('放置错误', '放置成功', '放置失败', '待确认', '机器人放置失败', '机器人抓放失败', '执行异常')
 
@@ -774,10 +831,16 @@ def route_label(row):
 
 
 def filtered(rows, query):
+    if query.get('phase_ids'):
+        ids = str(query['phase_ids']).split(',')
+        if len(ids) > 1000 or not all(value.isascii() and value.isdecimal() and int(value) > 0 for value in ids):
+            raise ValueError('无效的阶段范围')
+        allowed = {int(value) for value in ids}
+        rows = [row for row in rows if int(row['phase_id']) in allowed]
     if query.get('omit_debug') == '1':
         rows = [row for row in rows if row['record_usage'] != 'debug']
     for key in FILTERS:
-        if key in ('mode', 'omit_debug'):
+        if key in ('mode', 'omit_debug', 'phase_ids'):
             continue
         if query.get(key):
             wanted = '' if query[key] == '__empty__' else str(query[key])
@@ -789,6 +852,30 @@ def filtered(rows, query):
                  '机器人抓放失败': lambda r: '失败' in (r['pick_status'],r['place_status']), '待确认': lambda r: r['outcome'] == '待确认',
                  '机器人放置失败': lambda r: r['place_status'] == '失败', '执行异常': execution_anomaly}.get(query.get('mode'))
     return [r for r in rows if predicate(r)] if predicate else rows
+
+
+def phase_scope(rows, phases, mode='all', start_id='', end_id=''):
+    """Return rows in all phases, one phase, or an inclusive ordered phase range."""
+    ordered = sorted(phases, key=lambda phase: (phase['started'], phase['id']))
+    if mode in ('', 'all'):
+        return list(rows), '全部阶段'
+    by_id = {str(phase['id']): index for index, phase in enumerate(ordered)}
+    if mode == 'single':
+        key = str(start_id or '')
+        if key not in by_id:
+            raise ValueError('请选择有效的测试阶段')
+        phase = ordered[by_id[key]]
+        return [row for row in rows if str(row['phase_id']) == key], f'阶段：{phase["name"]}'
+    if mode == 'range':
+        first, last = str(start_id or ''), str(end_id or '')
+        if first not in by_id or last not in by_id:
+            raise ValueError('请选择有效的起止阶段')
+        if by_id[first] > by_id[last]:
+            raise ValueError('起始阶段不能晚于结束阶段')
+        selected = {str(phase['id']) for phase in ordered[by_id[first]:by_id[last] + 1]}
+        return [row for row in rows if str(row['phase_id']) in selected], \
+            f'阶段区间：{ordered[by_id[first]]["name"]} 至 {ordered[by_id[last]]["name"]}'
+    raise ValueError('无效的阶段筛选方式')
 
 
 def metrics(rows):
