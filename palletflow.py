@@ -162,16 +162,23 @@ def evidence_catalog(source, paths, limit=160):
 def grasp_photos(source, store, row, paths):
     """Save only the head-camera grasp photos used for box-colour inspection."""
     counts = 0
-    for base in paths:
-        if len(base) != 3 or base[0] != 'perc-grasp':
+    primary = [base for base in paths if len(base) == 3 and base[0] == 'perc-grasp']
+    fallback = [base for base in paths if len(base) == 3 and base[0] == 'grasp-selection']
+    for base in (*primary, *fallback):
+        if len(base) != 3 or (base[0] not in ('perc-grasp', 'grasp-selection')):
             continue
+        fallback_mode = base[0] == 'grasp-selection'
         directory = (*base, 'raw')
         try:
-            if not all(stat.S_ISDIR(source.attr(directory[:depth]).mode)
-                       for depth in range(1, len(directory) + 1)):
-                continue
-            names = sorted(entry.name for entry in source.list(directory)
-                           if stat.S_ISREG(entry.mode) and entry.name.endswith('_color_head.jpg'))
+            if fallback_mode:
+                directory = base
+                names = ['head-0.jpg']
+            else:
+                if not all(stat.S_ISDIR(source.attr(directory[:depth]).mode)
+                           for depth in range(1, len(directory) + 1)):
+                    continue
+                names = sorted(entry.name for entry in source.list(directory)
+                               if stat.S_ISREG(entry.mode) and entry.name.endswith('_color_head.jpg'))
         except (OSError, ValueError):
             continue
         for name in names:
@@ -182,6 +189,8 @@ def grasp_photos(source, store, row, paths):
                 counts += 1
             except (OSError, ValueError):
                 continue
+        if counts:
+            break
     return counts
 
 

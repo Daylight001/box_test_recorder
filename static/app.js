@@ -27,6 +27,8 @@ let perceptionKey;
 const photoFlags = new Map();
 const removedFieldPhotos = new Set();
 let robotEvidenceItems = [];
+let robotEvidenceSelected = new Set();
+let robotEvidenceTimer, robotEvidenceRequest = 0;
 
 const html = value => String(value ?? '').replace(/[&<>"']/g,ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 const outcomeLabel = value => ({'放置成功':'放置到位','放置失败':'放置未到位','放置错误':'放置未到位',
@@ -1462,38 +1464,64 @@ $('photos').onclick = guard(async()=>{
 },'editor-notice');
 
 function evidenceSelection() {
-  return [...$('robot-evidence-list').querySelectorAll('input[data-evidence-path]:checked')].map(input=>input.dataset.evidencePath);
+  return [...robotEvidenceSelected];
 }
 
 function renderEvidenceCatalog(items) {
   robotEvidenceItems = items || [];
+  const keyword = $('robot-evidence-filter').value.trim().toLowerCase();
+  const visible = robotEvidenceItems.filter(item=>!keyword || `${item.name} ${item.path}`.toLowerCase().includes(keyword));
   const list = $('robot-evidence-list');
-  list.innerHTML = robotEvidenceItems.length ? robotEvidenceItems.map((item,index)=>{
+  list.innerHTML = visible.length ? visible.map((item,index)=>{
     const url = `/robot-image?${new URLSearchParams({day:day(),id:current,path:item.path,profile:state.profile})}`;
     return `<article class="evidence-card" data-evidence-category="${html(item.category)}">
-      <label><input type="checkbox" data-evidence-path="${html(item.path)}"><span>${html(item.category_label)}</span></label>
+      <label><input type="checkbox" data-evidence-path="${html(item.path)}" ${robotEvidenceSelected.has(item.path)?'checked':''}><span>${html(item.category_label)}</span></label>
       <a href="${html(url)}" target="_blank" rel="noopener"><img src="${html(url)}" alt="${html(item.name)}" loading="lazy"></a>
       <small>${html(item.name)}<br>${html(item.attempt)}</small>
     </article>`;
-  }).join('') : '<p class="muted">当前测试没有找到可读取的机器人图片。</p>';
-  $('robot-evidence-count').textContent = `共 ${robotEvidenceItems.length} 张候选图片，已选 0 张`;
+  }).join('') : `<p class="muted">${robotEvidenceItems.length ? '没有匹配文件名的图片。' : '当前测试没有找到可读取的机器人图片。'}</p>`;
+  $('robot-evidence-count').textContent = `候选 ${robotEvidenceItems.length} 张，当前显示 ${visible.length} 张，已选 ${robotEvidenceSelected.size} 张`;
 }
 
 function refreshEvidenceCount() {
-  $('robot-evidence-count').textContent = `共 ${robotEvidenceItems.length} 张候选图片，已选 ${evidenceSelection().length} 张`;
   for (const input of $('robot-evidence-list').querySelectorAll('input[data-evidence-path]')) {
     input.closest('.evidence-card').classList.toggle('selected',input.checked);
+  }
+  $('robot-evidence-count').textContent = `候选 ${robotEvidenceItems.length} 张，当前显示 ${$('robot-evidence-list').querySelectorAll('.evidence-card').length} 张，已选 ${robotEvidenceSelected.size} 张`;
+}
+
+async function loadEvidenceCatalog(quiet=false) {
+  const ticket = ++robotEvidenceRequest;
+  if (!quiet) $('robot-evidence-count').textContent = '正在刷新图片目录…';
+  try {
+    const result = await api('/api/robot-evidence-catalog',{day:day(),profile:state.profile,id:current});
+    if (ticket!==robotEvidenceRequest || !$('robot-evidence-dialog').open) return;
+    renderEvidenceCatalog(result.items);
+  } catch (error) {
+    if (!quiet) notice(error.message,true,'robot-evidence-notice');
   }
 }
 
 $('robot-evidence').onclick = guard(async()=>{
-  notice('正在读取当前测试关联的机器人图片…',false,'editor-notice');
-  const result = await api('/api/robot-evidence-catalog',{day:day(),profile:state.profile,id:current});
-  renderEvidenceCatalog(result.items);
-  notice('',false,'editor-notice');
+  robotEvidenceSelected = new Set();
+  $('robot-evidence-filter').value = '';
   $('robot-evidence-dialog').showModal();
+  await loadEvidenceCatalog();
+  clearInterval(robotEvidenceTimer);
+  robotEvidenceTimer = setInterval(()=>{
+    if ($('robot-evidence-auto').checked && $('robot-evidence-dialog').open) void loadEvidenceCatalog(true);
+  },2500);
 },'editor-notice');
-$('robot-evidence-list').onchange = refreshEvidenceCount;
+$('robot-evidence-list').onchange = event=>{
+  const input = event.target.closest('input[data-evidence-path]');
+  if (!input) return;
+  if (input.checked) robotEvidenceSelected.add(input.dataset.evidencePath);
+  else robotEvidenceSelected.delete(input.dataset.evidencePath);
+  refreshEvidenceCount();
+};
+$('robot-evidence-filter').oninput = ()=>renderEvidenceCatalog(robotEvidenceItems);
+$('robot-evidence-refresh').onclick = guard(()=>loadEvidenceCatalog(),'robot-evidence-notice');
+$('robot-evidence-dialog').addEventListener('close',()=>clearInterval(robotEvidenceTimer));
 $('robot-evidence-toolbar').onclick = event=>{
   const action = event.target.closest('[data-evidence-select]')?.dataset.evidenceSelect;
   if (!action) return;
@@ -1501,8 +1529,10 @@ $('robot-evidence-toolbar').onclick = event=>{
   for (const card of cards) {
     const input = card.querySelector('input[data-evidence-path]');
     const category = card.dataset.evidenceCategory || '';
-    input.checked = action==='all' || (action==='pick' && category==='perc-grasp') || (action==='place' && ['perc-place','place-selection','place-verification'].includes(category));
-    if (action==='none') input.checked = false;
+    const selected = action==='all' || (action==='pick' && ['perc-grasp','grasp-selection','hold-verification'].includes(category)) || (action==='place' && ['perc-place','place-selection','place-verification','wrist_capture','wrist_ibvs'].includes(category));
+    input.checked = action==='none' ? false : selected;
+    if (input.checked) robotEvidenceSelected.add(input.dataset.evidencePath);
+    else robotEvidenceSelected.delete(input.dataset.evidencePath);
   }
   refreshEvidenceCount();
 };
