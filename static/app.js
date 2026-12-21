@@ -1489,10 +1489,17 @@ function renderEvidenceCatalog(items) {
 function renderEvidenceCategories() {
   const labels = new Map();
   for (const item of robotEvidenceItems) labels.set(item.category,item.category_label);
-  const order = ['perc-grasp','grasp-selection','hold-verification','perc-place','place-selection','place-verification','wrist_capture','wrist_ibvs'];
-  $('robot-evidence-categories').innerHTML = order.filter(category=>labels.has(category)).map(category=>
-    `<button type="button" class="evidence-category-filter ${robotEvidenceCategories.has(category)?'selected':''}" data-evidence-category-filter="${html(category)}">${html(labels.get(category))}<small>${html(category)}</small></button>`
-  ).join('');
+  const order = [
+    ['perc-grasp','抓取感知'],['grasp-selection','抓取选框'],['hold-verification','持箱复核'],['perc-place','放置感知'],
+    ['place-selection','放置选框'],['place-verification','放箱复核'],['pallet-corners','托盘角点'],['pallet-pattern','托盘纹理'],
+  ];
+  const counts = new Map(order.map(([category])=>[category,0]));
+  for (const item of robotEvidenceItems) counts.set(item.category,(counts.get(item.category) || 0) + 1);
+  $('robot-evidence-categories').innerHTML = order.map(([category,defaultLabel])=>{
+    const count = counts.get(category) || 0;
+    const label = labels.get(category) || defaultLabel;
+    return `<button type="button" class="evidence-category-filter ${robotEvidenceCategories.has(category)?'selected':''}" data-evidence-category-filter="${html(category)}" ${count?'':'disabled'}>${html(label)}<small>${html(category)} · ${count} 张</small></button>`;
+  }).join('');
 }
 
 function refreshEvidenceCount() {
@@ -1543,20 +1550,6 @@ $('robot-evidence-categories').onclick = event=>{
 };
 $('robot-evidence-refresh').onclick = guard(()=>loadEvidenceCatalog(),'robot-evidence-notice');
 $('robot-evidence-dialog').addEventListener('close',()=>clearInterval(robotEvidenceTimer));
-$('robot-evidence-toolbar').onclick = event=>{
-  const action = event.target.closest('[data-evidence-select]')?.dataset.evidenceSelect;
-  if (!action) return;
-  const cards = [...$('robot-evidence-list').querySelectorAll('.evidence-card')];
-  for (const card of cards) {
-    const input = card.querySelector('input[data-evidence-path]');
-    const category = card.dataset.evidenceCategory || '';
-    const selected = action==='all' || (action==='pick' && ['perc-grasp','grasp-selection','hold-verification'].includes(category)) || (action==='place' && ['perc-place','place-selection','place-verification','wrist_capture','wrist_ibvs'].includes(category));
-    input.checked = action==='none' ? false : selected;
-    if (input.checked) robotEvidenceSelected.add(input.dataset.evidencePath);
-    else robotEvidenceSelected.delete(input.dataset.evidencePath);
-  }
-  refreshEvidenceCount();
-};
 $('robot-evidence-save').onclick = guard(async()=>{
   const paths = evidenceSelection();
   if (!paths.length) throw new Error('请至少选择一张机器人图片');

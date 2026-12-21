@@ -21,6 +21,8 @@ ARCHIVE_PHASES = {
     'place-verification': 'place',
     'wrist_capture': 'place',
     'wrist_ibvs': 'place',
+    'pallet-corners': 'support',
+    'pallet-pattern': 'support',
 }
 TWO_LEVEL_PHASES = frozenset({'wrist_ibvs'})
 DATA_TYPE_LABELS = {
@@ -32,6 +34,8 @@ DATA_TYPE_LABELS = {
     'place-verification': '放箱复核',
     'wrist_capture': '手腕快拍',
     'wrist_ibvs': '手腕微调',
+    'pallet-corners': '托盘角点',
+    'pallet-pattern': '托盘纹理',
 }
 ATTEMPT = re.compile(r'\d{2}-\d{2}-\d{2}-\d{6}_[1-9]\d*-[1-9]\d*-[1-9]\d*')
 WRIST_CAPTURE_ATTEMPT = re.compile(r'\d{6}_\d{3}_[1-9]\d*-[1-9]\d*-[1-9]\d*')

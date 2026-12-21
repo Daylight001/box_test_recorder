@@ -242,7 +242,7 @@
 </form></dialog>
 <dialog id="robot-evidence-dialog"><div class="dialog-body evidence-picker">
   <div class="dialog-head"><div><h2>选择机器人排查图片</h2><small class="muted">从当前测试关联的机器人资料中选择，原始数据保持只读。</small></div><button type="button" class="close" data-close="robot-evidence-dialog" aria-label="关闭">×</button></div>
-  <div id="robot-evidence-toolbar" class="actions evidence-toolbar"><button type="button" data-evidence-select="all">全选</button><button type="button" data-evidence-select="none">取消全选</button><button type="button" data-evidence-select="pick">只看抓取</button><button type="button" data-evidence-select="place">只看放置</button><input id="robot-evidence-filter" type="search" placeholder="按文件名筛选" aria-label="按文件名筛选"><button type="button" id="robot-evidence-refresh">刷新图片</button><label class="toggle"><input id="robot-evidence-auto" type="checkbox" checked>自动刷新</label><span id="robot-evidence-count" class="muted"></span></div>
+  <div id="robot-evidence-toolbar" class="actions evidence-toolbar"><input id="robot-evidence-filter" type="search" placeholder="按文件名筛选" aria-label="按文件名筛选"><button type="button" id="robot-evidence-refresh">刷新图片</button><label class="toggle"><input id="robot-evidence-auto" type="checkbox" checked>自动刷新</label><span id="robot-evidence-count" class="muted"></span></div>
   <div id="robot-evidence-categories" class="evidence-categories" aria-label="按机器人数据类别筛选"></div>
   <div id="robot-evidence-list" class="evidence-grid"></div>
   <div id="robot-evidence-notice" class="notice" hidden aria-live="polite"></div>
