@@ -17,6 +17,7 @@ import webbrowser
 import paramiko
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from time import monotonic
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -167,6 +168,7 @@ class Application:
         self.delivery_lock = threading.Lock()
         self.connection = ConnectionSettings(self.home)
         self.connection_lock = threading.RLock()
+        self.evidence_preview_cache = {}
         self.folder_lock = threading.Lock()
         self.csrf = secrets.token_urlsafe(32)
         self.activate()
@@ -383,21 +385,24 @@ class Application:
             store, endpoint, password = self.store, self.robot_endpoint(), self.connection.password
             return self.jobs.submit('读取抓取箱体照片',lambda p:self.fetch(store,endpoint,password,row,p),
                                     {'day':day,'record':row['id'],'profile':endpoint.key, **({'owner': actor} if actor else {})})
-        if path == '/api/robot-evidence-catalog':
-            row = self.get(f"/api/record/{int(payload['id'])}",{'day':day})['record']
-            if not row['source']:
-                raise ValueError('该记录尚未关联机器人目录')
+        if path in ('/api/robot-evidence-catalog', '/api/robot-evidence'):
+            row = self.get(f"/api/record/{int(payload['id'])}", {'day':day})['record']
+            if not row['source'] or self.replay or self.robot_endpoint().data_format != 'palletflow':
+                raise ValueError('该记录尚未关联 PalletFlow 机器人目录')
             with self.open_snapshot(self.robot_endpoint(), self.connection.password) as feed:
-                paths = palletflow.associations(feed.snapshot(day), self.store.source_aliases(day)).get(row['source'], ())
+                documents = feed.snapshot(day)
             with self.source(self.robot_endpoint(), self.connection.password) as source:
-                return {'items':palletflow.evidence_catalog(source, paths), 'profile':self.connection.endpoint.key}
-        if path == '/api/robot-evidence':
-            row = self.get(f"/api/record/{int(payload['id'])}",{'day':day})['record']
-            if not row['source']:
-                raise ValueError('该记录尚未关联机器人目录')
-            with self.open_snapshot(self.robot_endpoint(), self.connection.password) as feed:
-                paths = palletflow.associations(feed.snapshot(day), self.store.source_aliases(day)).get(row['source'], ())
-            with self.source(self.robot_endpoint(), self.connection.password) as source:
+                paths, nearby = palletflow.evidence_paths_for_record(source, day, row, documents, self.store.source_aliases(day))
+                if path == '/api/robot-evidence-catalog':
+                    items = palletflow.evidence_catalog(source, paths)
+                    candidates = palletflow.evidence_catalog(source, nearby) if payload.get('nearby') is True else []
+                    for candidate, images in ((False, items), (True, candidates)):
+                        key = (self.robot_endpoint(), day, row['id'], row['source'], candidate)
+                        self.evidence_preview_cache[key] = (monotonic() + 20, {item['path'] for item in images})
+                    if len(self.evidence_preview_cache) > 32:
+                        for key in list(self.evidence_preview_cache)[:-32]:
+                            del self.evidence_preview_cache[key]
+                    return {'items':items, 'nearby':candidates, 'profile':self.connection.endpoint.key}
                 count = palletflow.selected_evidence(source, self.store, row, paths, payload.get('paths'))
             return {'saved':count}
         if path == '/api/download':
@@ -464,18 +469,30 @@ class Application:
             mime = 'text/javascript' if path.endswith('.js') else 'text/css'
             return Content((STATIC / path[1:]).read_bytes(), mime + '; charset=utf-8')
         if path == '/robot-image':
-            day = day_string(query['day'])
-            row = self.get(f"/api/record/{int(query['id'])}", {'day':day})['record']
-            requested = str(query.get('path',''))
-            if not row['source'] or not requested:
-                raise ValueError('无效的机器人图片请求')
-            with self.open_snapshot(self.robot_endpoint(), self.connection.password) as feed:
-                paths = palletflow.associations(feed.snapshot(day), self.store.source_aliases(day)).get(row['source'], ())
-            with self.source(self.robot_endpoint(), self.connection.password) as source:
-                allowed = {item['path'] for item in palletflow.evidence_catalog(source, paths)}
+            with self.connection_lock:
+                if query.get('profile') and not shared and query['profile'] != self.connection.endpoint.key:
+                    raise ValueError('机器人连接已切换，请刷新页面后再操作')
+                day = day_string(query['day'])
+                row = self.get(f"/api/record/{int(query['id'])}", {'day':day})['record']
+                requested = str(query.get('path',''))
+                endpoint, password = self.robot_endpoint(), self.connection.password
+                if not row['source'] or not requested or self.replay or endpoint.data_format != 'palletflow':
+                    raise ValueError('无效的机器人图片请求')
+                candidate = query.get('nearby') == '1'
+                key = (endpoint, day, row['id'], row['source'], candidate)
+                expires, allowed = self.evidence_preview_cache.get(key, (0, set()))
+                if monotonic() >= expires:
+                    with self.open_snapshot(endpoint, password) as feed:
+                        documents = feed.snapshot(day)
+                    with self.source(endpoint, password) as source:
+                        paths, nearby = palletflow.evidence_paths_for_record(source, day, row, documents, self.store.source_aliases(day))
+                        allowed = {item['path'] for item in palletflow.evidence_catalog(source, nearby if candidate else paths)}
+                    if key in self.evidence_preview_cache or len(self.evidence_preview_cache) < 32:
+                        self.evidence_preview_cache[key] = (monotonic() + 20, allowed)
                 if requested not in allowed:
-                    raise ValueError('图片不属于当前测试记录')
-                content = read_limited(source, tuple(requested.split('/')), 15_000_000)
+                    raise ValueError('图片不属于当前排查范围')
+            with self.source(endpoint, password) as source:
+                content = palletflow.evidence_image(source, requested)
             return Content(content, mimetypes.guess_type(requested)[0] or 'image/jpeg')
         if path.startswith('/image/'):
             store = self.deliveries.store(query['dataset']) if query.get('dataset') else self.store
@@ -527,7 +544,8 @@ class Application:
         with self.source(endpoint,password) as source:
             if not self.replay and endpoint.data_format == 'palletflow':
                 with self.open_snapshot(endpoint, password) as feed:
-                    paths = palletflow.associations(feed.snapshot(row['day']), store.source_aliases(row['day'])).get(row['source'], ())
+                    documents = feed.snapshot(row['day'])
+                paths, _ = palletflow.evidence_paths_for_record(source, row['day'], row, documents, store.source_aliases(row['day']))
                 if not paths:
                     return {'stage':'未关联感知目录','message':'此作业没有可确认关联的感知目录，请查看全天原始数据'}
                 count = palletflow.grasp_photos(source,store,row,paths)

@@ -1,18 +1,21 @@
 """Read PalletFlow evidence without guessing which operation produced it."""
+import json
 import re
 import stat
-from datetime import date
+from datetime import date, datetime, timedelta
 
 from palletflow_feed import (
     ARCHIVE_PHASES,
     DATA_TYPE_LABELS,
     ATTEMPT,
     PHASES,
+    RECORDING,
+    valid_evidence,
     TWO_LEVEL_PHASES,
     WRIST_CAPTURE_ATTEMPT,
     WRIST_IBVS_ATTEMPT,
 )
-from robot_data import read_limited, save_image
+from robot_data import component, read_limited, save_image
 
 
 def _ibvs_day(name):
@@ -76,6 +79,77 @@ def associations(documents, aliases=None):
     return paths
 
 
+def _attempt_time(path):
+    if len(path) == 3 and ATTEMPT.fullmatch(path[-1]):
+        try:
+            return datetime.strptime(f'{path[1]} {path[-1].split("_", 1)[0]}', '%Y-%m-%d %H-%M-%S-%f')
+        except ValueError:
+            pass
+    return None
+
+
+def evidence_paths_for_record(source, day, row, documents, aliases):
+    name = row['source']
+    paths = associations(documents, aliases)
+    same_record = {key for key, doc in documents.items()
+                   if key == name or aliases.get(key) == name or name in doc.get('source_aliases', ())}
+    confirmed = {tuple(path) for key in same_record | {name} for path in paths.get(key, ()) if valid_evidence(path)}
+    owned_elsewhere = {tuple(path) for key, doc in documents.items() if key not in same_record for path in doc['paths']}
+    confirmed.difference_update(owned_elsewhere)
+    identities = {recording for key in same_record for recording in documents[key].get('recording_ids', ())
+                  if RECORDING.fullmatch(recording)}
+    if log := re.search(r'站点日志：grasp_(\d{8}T\d{12})\.log', row.get('source_warning', '')):
+        identities.add(log[1])
+    times = [stamp for path in confirmed if (stamp := _attempt_time(path)) is not None]
+    for key in identities:
+        try:
+            times.append(datetime.strptime(key, '%Y%m%dT%H%M%S%f'))
+        except ValueError:
+            continue
+    if not times:
+        return tuple(sorted(confirmed)), ()
+    # Time/slot only narrows the search. It never authorizes an attachment.
+    begin, end = min(times) - timedelta(seconds=5), max(times) + timedelta(seconds=10)
+    slots = {row.get('pick_slot'), row.get('place_slot')}
+    slots.update(path[-1].split('_', 1)[1] for path in confirmed if _attempt_time(path))
+    candidates = []
+    for path in day_paths(source, day):
+        stamp = _attempt_time(path)
+        if stamp is None or not begin <= stamp <= end or path in confirmed or path in owned_elsewhere:
+            continue
+        candidates.append((min(abs(stamp - anchor) for anchor in times), path))
+    nearby = []
+    for _, path in sorted(candidates)[:80]:
+        context = {}
+        try:
+            if not all(stat.S_ISDIR(source.attr(path[:depth]).mode) for depth in range(1, len(path) + 1)):
+                continue
+            doc = json.loads(read_limited(source, (*path, 'run.json'), 512_000))
+            if isinstance(doc, dict) and isinstance(doc.get('context'), dict):
+                context = doc['context']
+        except (OSError, ValueError):
+            pass
+        if context.get('task_id') and context['task_id'] != row.get('task_id'):
+            continue
+        if context.get('job_id') and context['job_id'] != row.get('job_id'):
+            continue
+        recording = context.get('recording_id')
+        if isinstance(recording, str) and recording and identities:
+            if recording in identities:
+                confirmed.add(path)
+            continue
+        if path[-1].split('_', 1)[1] in slots or ARCHIVE_PHASES[path[0]] == 'support':
+            nearby.append(path)
+    return tuple(sorted(confirmed)), tuple(nearby)
+
+
+def evidence_image(source, path):
+    parts = tuple(component(part) for part in path.split('/'))
+    if not all(stat.S_ISDIR(source.attr(parts[:depth]).mode) for depth in range(1, len(parts))):
+        raise ValueError('图片路径不是普通目录')
+    return read_limited(source, parts, 15_000_000)
+
+
 def photos(source, store, row, paths):
     counts = {'pick': 0, 'place': 0}
     label = {'pick': '抓取照片', 'place': '放置感知照片'}
@@ -122,9 +196,9 @@ def _image_entries(source, directory, limit=120):
     found = []
     pending = [(tuple(directory), 0)]
     seen = set()
-    while pending and len(found) < limit:
+    while pending and len(found) < limit and len(seen) < 150:
         current, depth = pending.pop(0)
-        if current in seen or depth > 2:
+        if current in seen or depth > 4:
             continue
         seen.add(current)
         try:
@@ -133,7 +207,7 @@ def _image_entries(source, directory, limit=120):
             continue
         for entry in sorted(entries, key=lambda item: item.name):
             parts = (*current, entry.name)
-            if stat.S_ISDIR(entry.mode) and depth < 2:
+            if stat.S_ISDIR(entry.mode) and depth < 4:
                 pending.append((parts, depth + 1))
             elif stat.S_ISREG(entry.mode) and entry.name.lower().endswith(tuple(IMAGE_SUFFIXES)):
                 found.append({'path': '/'.join(parts), 'name': entry.name, 'size': entry.size})
@@ -147,9 +221,14 @@ def evidence_catalog(source, paths, limit=160):
     items = []
     seen = set()
     for base in paths:
-        if len(base) not in (2, 3) or base in seen:
+        if not valid_evidence(base) or base in seen:
             continue
         seen.add(base)
+        try:
+            if not all(stat.S_ISDIR(source.attr(base[:depth]).mode) for depth in range(1, len(base) + 1)):
+                continue
+        except (OSError, ValueError):
+            continue
         for item in _image_entries(source, base, max(1, limit - len(items))):
             item.update(category=base[0], category_label=labels.get(base[0], base[0]),
                         attempt='/'.join(base))
@@ -198,13 +277,13 @@ def selected_evidence(source, store, row, paths, selected):
     allowed = {item['path']: item for item in evidence_catalog(source, paths)}
     if not isinstance(selected, list) or len(selected) > 30:
         raise ValueError('每次最多选择 30 张机器人排查图片')
+    if any(not isinstance(key, str) or key not in allowed for key in selected):
+        raise ValueError('所选图片不属于当前测试记录')
     count = 0
-    for remote_key in selected:
-        item = allowed.get(str(remote_key))
-        if not item:
-            raise ValueError('所选图片不属于当前测试记录')
+    for remote_key in dict.fromkeys(selected):
+        item = allowed[remote_key]
         try:
-            content = read_limited(source, tuple(item['path'].split('/')), 15_000_000)
+            content = evidence_image(source, item['path'])
             save_image(store, row['id'], content,
                        f"机器人排查图片 · {item['category_label']} · {item['name']}",
                        '机器人排查图片', item['path'])

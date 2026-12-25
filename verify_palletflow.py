@@ -25,6 +25,35 @@ WRIST_IBVS = ('wrist_ibvs', '20261205-090120-654321')
 
 
 class PalletFlowTests(unittest.TestCase):
+    def test_evidence_association_does_not_require_identical_archive_timestamp(self):
+        from palletflow import evidence_catalog, evidence_paths_for_record, selected_evidence
+
+        recording = '20261205T090000000001'
+        pick = ('perc-grasp', DAY, '09-00-00-500000_3-2-1')
+        nearby = ('perc-place', DAY, '09-00-01-100000_3-2-1')
+        wrong_run = ('perc-place', DAY, '09-00-01-200000_3-2-1')
+        other = ('perc-place', DAY, '09-00-01-300000_3-2-1')
+        docs = {'source': {'paths': [GRASP_SEL], 'recording_ids': [recording]},
+                'other': {'paths': [other], 'recording_ids': []}}
+        row = {'source': 'source', 'task_id': 'task1', 'job_id': 'job1', 'pick_slot': '1-2-3'}
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            for attempt, context in ((pick, {'recording_id': recording, 'task_id': 'task1'}), (nearby, {}),
+                                     (wrong_run, {'recording_id': '20261205T090001200000'}), (other, {}),
+                                     (GRASP_SEL, {})):
+                dest = root.joinpath(*attempt, 'process', 'visual', 'view')
+                dest.mkdir(parents=True)
+                (dest / 'result.jpg').write_bytes(b'test')
+                root.joinpath(*attempt, 'run.json').write_text(json.dumps({'context': context}), encoding='utf-8')
+            source = LocalSource(root)
+            confirmed, candidates = evidence_paths_for_record(source, DAY, row, docs, {})
+            self.assertEqual(set(confirmed), {GRASP_SEL, pick})
+            self.assertEqual(candidates, (nearby,))
+            items = evidence_catalog(source, confirmed)
+            self.assertEqual({item['category'] for item in items}, {'grasp-selection', 'perc-grasp'})
+            with self.assertRaisesRegex(ValueError, '不属于当前测试记录'):
+                selected_evidence(source, None, row, confirmed, [items[0]['path'], evidence_catalog(source, candidates)[0]['path']])
+
     def test_photos_fall_back_per_action_to_linked_selection_frames(self):
         with TemporaryDirectory() as folder:
             base = Path(folder)

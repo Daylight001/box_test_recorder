@@ -44,7 +44,7 @@ READ = {'/api/health', '/api/state', '/api/delivery-sources', '/api/delivery-pre
         '/api/jobs', '/api/jobs/latest', '/export/materials', '/export/pdf', '/export/xlsx', '/export/csv', '/export/zip'}
 WRITE = {'/api/save', '/api/link', '/api/lower-color', '/api/method-hints', '/api/period', '/api/photos', '/api/upload',
          '/api/scan', '/api/download-catalog', '/api/download', '/api/download-control', '/api/retry-download',
-         '/api/import-delivery'}
+         '/api/import-delivery', '/api/robot-evidence-catalog', '/api/robot-evidence'}
 PRIVATE_NETWORKS = tuple(ipaddress.IPv4Network(net) for net in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16'))
 CONNECTION_WRITE = {'/api/server-connection/test','/api/server-connection/save'}
 
@@ -366,7 +366,7 @@ class SharedService:
             if not self.raw:
                 raise FileNotFoundError
             return self.raw.get(user, jid)
-        if (path in READ or path in ('/', '/app.js', '/style.css')
+        if (path in READ or path in ('/', '/app.js', '/style.css', '/robot-image')
                 or re.fullmatch(r'/(?:image/|api/record/)[0-9]{1,18}', path)):
             result = self.app.read(path, query, csrf, shared=True)
             if path == '/api/state':
@@ -424,7 +424,7 @@ class SharedService:
         payload = payload_object(body)
         payload.pop('profile',None)
         result = self.app.post(path,payload,actor=user)
-        if path == '/api/download-catalog':
+        if path in ('/api/download-catalog', '/api/robot-evidence-catalog'):
             result['profile'] = self.robots.active
         return result
 
