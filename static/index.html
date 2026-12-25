@@ -380,25 +380,37 @@
 </form></dialog>
 <dialog id="period-dialog"><form id="period-form" class="dialog-body compact">
   <div class="dialog-head"><h2 id="period-title"></h2><button type="button" class="close" data-close="period-dialog" aria-label="关闭">×</button></div>
-  <p class="muted">换拆码方式、调整参数或切换代码版本时，可以新建阶段，方便分组比较。生效时间后的新记录会带上本阶段的默认方式，已录入的记录保留原来的阶段。测试条件相同可继续使用默认阶段。</p>
+  <p class="muted">换拆码方式、调参数或换代码版本时可新建阶段做分组对比。常规测试只需填写下方基础信息。</p>
   <p id="phase-edit-note" class="muted" hidden>修改阶段名称会更新关联记录显示的阶段名；修改生效时间不会自动调整已有记录的阶段归属。</p>
   <input type="hidden" name="phase_id">
   <label>名称<input name="name" required maxlength="80" autocomplete="off" placeholder="例如 16:30 起改用侧推式放…"></label><label>生效时间<input type="datetime-local" name="started" step="1" required></label>
-  <div id="phase-fields" class="phase-fields"><label>默认拆垛方式<input name="pick_method" list="pick-methods" autocomplete="off"><datalist id="pick-methods"></datalist></label><label>默认码垛方式<input name="place_method" list="place-methods" autocomplete="off"><datalist id="place-methods"></datalist></label><label>参数／代码版本／测试条件<textarea name="conditions" rows="3"></textarea></label></div>
-  <fieldset>
-    <legend>托盘每层格位</legend>
-    <div class="edit-grid">
-      <label>行数<input name="tray_rows" type="number" min="1" max="99" step="1" value="3" required></label>
-      <label>列数<input name="tray_cols" type="number" min="1" max="99" step="1" value="3" required></label>
+  <div id="phase-fields" class="phase-fields"><label>默认拆垛方式<input name="pick_method" list="pick-methods" autocomplete="off"><datalist id="pick-methods"></datalist></label><label>默认码垛方式<input name="place_method" list="place-methods" autocomplete="off"><datalist id="place-methods"></datalist></label><label>参数／代码版本／测试条件<textarea name="conditions" rows="3" placeholder="例如：视觉定位 v2.3、更换纸箱批次、调低放箱速度…"></textarea></label></div>
+  <details id="phase-advanced" class="connection-advanced phase-advanced">
+    <summary><span>托盘布局与抓放推断（可选）</span><span id="phase-advanced-summary" class="muted">3×3 托盘 · 常规自动推断（常规测试无需修改）</span></summary>
+    <div class="phase-advanced-body">
+      <fieldset>
+        <legend>托盘每层格位</legend>
+        <div class="edit-grid">
+          <label>行数<input name="tray_rows" type="number" min="1" max="99" step="1" value="3" required></label>
+          <label>列数<input name="tray_cols" type="number" min="1" max="99" step="1" value="3" required></label>
+        </div>
+        <small>托盘一层有几行几列（默认 3×3），拆垛、码垛共用；换其他规格托盘时才需修改。</small>
+      </fieldset>
+      <label class="toggle"><input type="checkbox" name="infer_methods">按自定义初始摆盘推断抓放方式（非常规摆盘时再勾）</label>
+      <small class="muted">不勾选时，新版机器人会自动读取日志或按满盘拆垛推测；仅当托盘一开始只摆了部分箱子时再勾选。</small>
+      <div class="phase-fields" id="initial-slots" hidden>
+        <div class="preset-row">
+          <span class="muted">快捷填充：</span>
+          <button type="button" class="preset-chip" data-layout-preset="standard">标准满盘拆 → 空盘码</button>
+          <button type="button" class="preset-chip" data-layout-preset="partial">示例：部分有箱</button>
+        </div>
+        <label>拆垛托盘初始箱位<input name="initial_pick" value="3×3×4" autocomplete="off" placeholder="例如 3×3×4 或 1-1-1, 1-2-1"></label>
+        <label>码垛托盘初始箱位<input name="initial_place" value="空盘" autocomplete="off" placeholder="例如 空盘 或 1-1-1"></label>
+        <div id="initial-slots-warn" class="connection-summary is-warn" role="status" aria-live="polite" hidden></div>
+        <small>满盘填「行×列×层」（如 3×3×4），空盘填「空盘」，部分有箱时列出有箱格位，可用逗号或空格分隔。重摆托盘后请新建测试阶段。</small>
+      </div>
     </div>
-    <small>拆垛、码垛托盘共用，按本阶段实际布局填写。</small>
-  </fieldset>
-  <label class="toggle"><input type="checkbox" name="infer_methods">根据本阶段初始箱位推断抓放方式</label>
-  <div class="phase-fields" id="initial-slots" hidden>
-    <label>拆垛托盘初始箱位<input name="initial_pick" value="3×3×4" autocomplete="off"></label>
-    <label>码垛托盘初始箱位<input name="initial_place" value="空盘" autocomplete="off"></label>
-    <small>确认后再保存。满盘填行×列×层，空盘填「空盘」，部分有箱时列出有箱格位，可用逗号或空格分隔。重摆托盘后请新建测试阶段。</small>
-  </div>
+  </details>
   <div id="period-notice" class="notice" hidden aria-live="polite"></div><div class="dialog-footer actions"><button class="primary" id="phase-save" type="submit">保存</button></div>
 </form></dialog>
 </body>

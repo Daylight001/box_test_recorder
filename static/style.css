@@ -1252,6 +1252,23 @@ dialog:has(.compact) { width: min(540px, calc(100% - 28px)); }
 .connection-advanced .edit-grid {
   margin-top: 10px;
 }
+.phase-advanced summary {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+.phase-advanced-body {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+}
+.phase-advanced fieldset {
+  background: var(--bg-surface);
+}
+#period-form input[readonly] {
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
 #record-details { padding: 10px 0; border-top: 1px solid var(--border-subtle); }
 #record-details summary { cursor: pointer; font-weight: var(--fw-semibold); font-size: var(--fs-sm); }
 #record-details .edit-grid { margin-top: 10px; }

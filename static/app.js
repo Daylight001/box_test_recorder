@@ -1177,10 +1177,13 @@ function openPeriod(phase=null) {
   const form = $('period-form');
   form.reset();
   const lastPhase = state.phases.at(-1);
+  const rowsVal = phase?.tray_rows ?? lastPhase.tray_rows ?? 3;
+  const colsVal = phase?.tray_cols ?? lastPhase.tray_cols ?? 3;
+  const hasInitial = Boolean(phase?.initial_slots);
+  const defaultFullPick = `${rowsVal}×${colsVal}×4`;
   form.elements.phase_id.value = phase?.id || '';
-  form.elements.tray_rows.value = lastPhase.tray_rows ?? 3;
-  form.elements.tray_cols.value = lastPhase.tray_cols ?? 3;
-  form.elements.initial_pick.dataset.suggested = phase ? '__preserve_existing_layout__' : form.elements.initial_pick.value;
+  form.elements.tray_rows.value = rowsVal;
+  form.elements.tray_cols.value = colsVal;
   const isDefault = Boolean(phase && state.phases[0] && String(phase.id) === String(state.phases[0].id));
   $('phase-edit-note').hidden = !phase;
   $('phase-edit-note').textContent = isDefault
@@ -1197,16 +1200,13 @@ function openPeriod(phase=null) {
   form.elements.pick_method.value = phase?.pick_method || lastPhase.pick_method;
   form.elements.place_method.value = phase?.place_method || lastPhase.place_method;
   form.elements.conditions.value = phase?.conditions || '';
-  form.elements.tray_rows.value = phase?.tray_rows ?? lastPhase.tray_rows ?? 3;
-  form.elements.tray_cols.value = phase?.tray_cols ?? lastPhase.tray_cols ?? 3;
   let layout = {};
-  try { layout = phase?.initial_slots ? JSON.parse(phase.initial_slots) : {}; } catch {}
-  form.elements.infer_methods.checked = Boolean(phase?.initial_slots);
-  form.elements.initial_pick.value = phase ? initialSlotsText(layout.pick,phase) : '3×3×4';
-  form.elements.initial_place.value = phase ? initialSlotsText(layout.place,phase) : '空盘';
-  if (phase) {
-    form.elements.initial_pick.dataset.suggested = '__preserve_existing_layout__';
-  }
+  try { layout = hasInitial ? JSON.parse(phase.initial_slots) : {}; } catch {}
+  form.elements.infer_methods.checked = hasInitial;
+  form.elements.initial_pick.value = hasInitial ? initialSlotsText(layout.pick,phase) : defaultFullPick;
+  form.elements.initial_place.value = hasInitial ? initialSlotsText(layout.place,phase) : '空盘';
+  form.elements.initial_pick.dataset.suggested = hasInitial ? '__preserve_existing_layout__' : defaultFullPick;
+  $('phase-advanced').open = hasInitial || Number(rowsVal) !== 3 || Number(colsVal) !== 3;
   renderInitialSlots();
   notice('',false,'period-notice');
   $('period-dialog').showModal();
@@ -1600,11 +1600,12 @@ $('phase-help-list').onclick = guard(async event=>{
   const button = event.target.closest('button[data-phase-action]');
   if (!button) return;
   const phase = state.phases.find(item=>String(item.id)===button.dataset.phaseId);
-  if (!phase || phase===state.phases[0]) return;
+  if (!phase) return;
   if (button.dataset.phaseAction==='edit') {
     $('phase-help-dialog').close();
     openPeriod(phase);
   } else if (button.dataset.phaseAction==='delete') {
+    if (phase===state.phases[0]) return;
     await deletePhase(phase);
   }
 },'phase-help-notice');
@@ -1732,6 +1733,28 @@ $('disconnect').onclick = guard(async()=>{
   $('config-form').reset(); $('config-dialog').close(); lastScanOk=false; lastSync=null; syncRevision=null;
   await load(); syncStatus('等待连接机器人');
 },'connection-notice');
+function updatePhaseAdvancedUi() {
+  const form = $('period-form');
+  const enabled = form.elements.infer_methods.checked;
+  const rows = Number(form.elements.tray_rows.value) || 3;
+  const cols = Number(form.elements.tray_cols.value) || 3;
+  const pickVal = form.elements.initial_pick.value.trim();
+  const placeVal = form.elements.initial_place.value.trim();
+  const summary = $('phase-advanced-summary');
+  if (summary) {
+    summary.textContent = enabled
+      ? `${rows}×${cols} 托盘 · 自定义摆盘（拆垛 ${pickVal || '未填'} / 码垛 ${placeVal || '空盘'}）`
+      : `${rows}×${cols} 托盘 · 常规自动推断（常规测试无需修改）`;
+  }
+  const warn = $('initial-slots-warn');
+  if (warn) {
+    const emptyPick = enabled && (!pickVal || pickVal === '空盘');
+    warn.hidden = !emptyPick;
+    warn.textContent = emptyPick
+      ? '提示：拆垛托盘初始填为「空盘」时，系统会认为拆垛盘上原本没有箱子，导致抓箱推断报冲突。若是常规满盘测试，请直接取消勾选上方推断开关，或点击「标准满盘拆 → 空盘码」。'
+      : '';
+  }
+}
 function renderInitialSlots() {
   const form = $('period-form');
   const enabled = form.elements.infer_methods.checked;
@@ -1742,9 +1765,32 @@ function renderInitialSlots() {
   if (tray_rows.validity.valid && tray_cols.validity.valid && initialPick.value === initialPick.dataset.suggested) {
     initialPick.value = initialPick.dataset.suggested = `${tray_rows.value}×${tray_cols.value}×4`;
   }
+  updatePhaseAdvancedUi();
 }
 for (const key of ['infer_methods','tray_rows','tray_cols']) {
   $('period-form').elements[key].onchange = renderInitialSlots;
+}
+for (const key of ['tray_rows','tray_cols','initial_pick','initial_place']) {
+  $('period-form').elements[key].oninput = updatePhaseAdvancedUi;
+}
+for (const chip of document.querySelectorAll('[data-layout-preset]')) {
+  chip.onclick = () => {
+    const form = $('period-form');
+    const rows = Number(form.elements.tray_rows.value) || 3;
+    const cols = Number(form.elements.tray_cols.value) || 3;
+    if (chip.dataset.layoutPreset === 'standard') {
+      const full = `${rows}×${cols}×4`;
+      form.elements.initial_pick.value = full;
+      form.elements.initial_pick.dataset.suggested = full;
+      form.elements.initial_place.value = '空盘';
+    } else if (chip.dataset.layoutPreset === 'partial') {
+      form.elements.initial_pick.value = '1-1-1, 1-2-1, 2-1-1';
+      form.elements.initial_pick.dataset.suggested = '__custom__';
+      form.elements.initial_place.value = '空盘';
+      form.elements.initial_pick.focus();
+    }
+    updatePhaseAdvancedUi();
+  };
 }
 $('period-form').onsubmit = guard(async event=>{
   event.preventDefault();
