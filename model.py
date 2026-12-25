@@ -105,18 +105,23 @@ def source_record(day, directory, doc, unreadable=False):
                 for x in (pick, place) if (x.get('result') or {}).get('message') or x.get('message')]
     messages = [message for message in messages if message.casefold() not in ('ok', 'success', 'successful')]
     robot_message = ' / '.join(messages)
-    failed_step = bool(re.search(r'execute_(?:pick|place)\s*步骤失败', robot_message, re.IGNORECASE))
-    explicit_timeout = bool(re.search(r'步骤.{0,12}超时|\btimeout\b|timed out', robot_message, re.IGNORECASE))
+    failed_step = bool(doc.get('step_failed')) or bool(
+        re.search(r'(?:execute_(?:pick|place)|[a-z][a-z0-9_]*)\s*步骤失败', robot_message, re.IGNORECASE))
+    explicit_timeout = bool(
+        re.search(r'步骤.{0,12}超时|\btimeout\b|timed out|exceeded its deadline', robot_message, re.IGNORECASE))
     explicit_stop = bool(re.search(r'手动停止|manual(?:ly)?[_ -]?stop', robot_message, re.IGNORECASE))
+    explicit_chassis = bool(re.search(r'底盘任务执行失败|底盘任务已取消', robot_message, re.IGNORECASE))
     pick_failed = pick_status == '失败' or pick_code == 'STATION-PICK-EMPTY' or bool(
         re.search(r'execute_pick\s*步骤失败', robot_message, re.IGNORECASE))
     confirmed_error = (pick_status in ('失败', '中断') or place_status in ('失败', '中断') or failed_step
-                       or pick_code == 'STATION-PICK-EMPTY' or explicit_timeout or explicit_stop)
+                       or pick_code == 'STATION-PICK-EMPTY' or explicit_timeout or explicit_stop or explicit_chassis)
     issue = ''
-    if confirmed_error and explicit_timeout:
-        issue = '步骤超时'
-    elif confirmed_error and explicit_stop:
+    if confirmed_error and explicit_stop:
         issue = '手动停止'
+    elif confirmed_error and explicit_timeout:
+        issue = '步骤超时'
+    elif confirmed_error and explicit_chassis:
+        issue = '底盘任务执行失败'
     elif confirmed_error and pick_failed:
         issue = '抓取失败'
     error_codes = [code for code in (pick_code, place_code) if code]

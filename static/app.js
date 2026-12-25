@@ -143,6 +143,75 @@ let viewName = 'records';
 let catalog, catalogRequest = 0, folder, folderRequest = 0, reportRequest = 0;
 const chosenSources = new Set();
 
+let lastScanFailed = false;
+let lastScanError = '';
+
+function updateConnectionUi() {
+  const btn = $('connection');
+  const textEl = $('connection-text');
+  const banner = $('connection-banner');
+  const bannerText = $('connection-banner-text');
+  const retryBtn = $('banner-retry');
+  const connectBtn = $('banner-connect');
+  const syncEl = $('sync-status');
+  if (!state) return;
+  let mode = 'disconnected';
+  if (state.replay) {
+    mode = 'replay';
+  } else if (state.server_robot) {
+    mode = state.sync?.ok ? 'ready' : state.sync ? 'error' : state.connection?.selected ? 'connecting' : 'disconnected';
+  } else if (lastScanOk) {
+    mode = 'ready';
+  } else if (lastScanFailed) {
+    mode = 'error';
+  } else if (state.ssh_configured) {
+    mode = 'connecting';
+  } else {
+    mode = 'disconnected';
+  }
+  btn.classList.toggle('ready', mode === 'ready' || mode === 'replay');
+  btn.classList.toggle('state-disconnected', mode === 'disconnected');
+  btn.classList.toggle('state-error', mode === 'error');
+  btn.classList.toggle('state-connecting', mode === 'connecting');
+  btn.disabled = state.replay;
+  const host = state.robot || state.connection?.host || '';
+  if (mode === 'replay') {
+    textEl.textContent = '历史回放';
+  } else if (state.server_robot) {
+    textEl.textContent = mode === 'ready' ? `${host || '服务器'} · 已同步` : mode === 'error' ? '服务器同步异常' : 'SSH 连接设置';
+  } else if (mode === 'ready') {
+    textEl.textContent = host ? `${host} · 已同步` : '机器人已同步';
+  } else if (mode === 'error') {
+    textEl.textContent = '连接异常 · 点击处理';
+  } else if (mode === 'connecting') {
+    textEl.textContent = host ? `${host} · 待同步` : '已设凭据 · 待同步';
+  } else {
+    textEl.textContent = '未连接机器人 · 点击连接';
+  }
+
+  syncEl.classList.toggle('is-live', mode === 'ready');
+  syncEl.classList.toggle('is-warn', mode === 'disconnected' || mode === 'connecting');
+  syncEl.classList.toggle('failed', mode === 'error');
+
+  const showBanner = !state.replay && viewName !== 'exports' && (mode === 'disconnected' || mode === 'error');
+  banner.hidden = !showBanner;
+  banner.classList.toggle('is-error', mode === 'error');
+  if (showBanner) {
+    if (mode === 'disconnected') {
+      bannerText.textContent = `当前未连接机器人${host ? `（${host}）` : ''}，下方展示的是本机历史记录，不会自动同步新测试。`;
+      retryBtn.hidden = true;
+      connectBtn.hidden = shared && !state.can_manage_robot;
+      connectBtn.textContent = '立即连接机器人';
+    } else {
+      const detail = state.server_robot ? (state.sync?.message || '请检查服务器连接配置') : (lastScanError || '请检查网络与账号密码');
+      bannerText.textContent = `机器人同步异常：${detail}`;
+      retryBtn.hidden = state.server_robot || !state.ssh_configured;
+      connectBtn.hidden = shared && !state.can_manage_robot;
+      connectBtn.textContent = '检查连接设置';
+    }
+  }
+}
+
 function showView(view) {
   viewName = view;
   for (const id of ['daybar','kpis','main-filters','kpi-scope-note']) $(id).hidden = view==='exports';
@@ -152,6 +221,7 @@ function showView(view) {
     if (active) tab.setAttribute('aria-current','page'); else tab.removeAttribute('aria-current');
     $(`view-${tab.dataset.view}`).hidden = !active;
   }
+  updateConnectionUi();
   placeJobbar();
   if (view==='exports' && state) openDelivery();
 }
@@ -172,9 +242,7 @@ function render() {
     $('delivery-robot').textContent = state.robot;
   }
   $('connection').hidden = shared && !state.can_manage_robot;
-  $('connection').classList.toggle('ready',state.replay || (state.server_robot ? !!state.sync?.ok : lastScanOk));
-  $('connection-text').textContent = state.server_robot ? 'SSH 连接设置' : state.replay ? '历史回放' : lastScanOk ? '最近读取成功' : state.ssh_configured ? '已设 SSH 凭据' : '连接设置';
-  $('connection').disabled = state.replay;
+  updateConnectionUi();
   $('delivery-robot').textContent = shared ? state.robot : state.replay ? '本地历史回放' : `当前机器人 ${state.robot}`;
   if (catalog && catalog.profile !== state.profile) {
     clearCatalog();
@@ -313,7 +381,7 @@ function showMachine(row) {
 function fillEditor(payload={}) {
   const row = payload.record;
   const loggedFailure = ['失败','中断'].includes(row?.pick_status) || ['失败','中断'].includes(row?.place_status);
-  const explicitFailureText = /execute_(?:pick|place)\s*步骤失败|\btimeout\b|timed out|超时|手动停止/i.test(row?.robot_message || '');
+  const explicitFailureText = /步骤失败|\btimeout\b|timed out|exceeded its deadline|超时|手动停止|底盘任务执行失败|底盘任务已取消|(?:place|pick|transit|nav|retreat|advance)_[a-z0-9_]+:/i.test(row?.robot_message || '');
   robotErrorPrefill = Boolean(row?.source && !row.edited && row.outcome==='执行异常' && (loggedFailure || explicitFailureText));
   recordRevision = row?.revision;
   candidateRevisions = new Map((payload.candidates || []).map(row=>[String(row.id), row.revision]));
@@ -665,9 +733,8 @@ async function startJob(path, data) {
 
 function syncStatus(text, failed=false) {
   $('sync-status').textContent = text;
-  $('sync-status').classList.toggle('failed',failed);
-  $('connection').classList.toggle('ready',state?.replay || lastScanOk);
-  if (!state?.replay) $('connection-text').textContent = lastScanOk ? '机器人已同步' : state?.ssh_configured ? '已设 SSH 凭据' : '连接设置';
+  lastScanFailed = failed;
+  updateConnectionUi();
 }
 
 async function scanDay(manual=false) {
@@ -686,6 +753,8 @@ async function scanDay(manual=false) {
       if (day()!==selectedDay || syncRequest!==promise) return;
       if (!result.ok) throw new Error(result.message);
       lastScanOk = true;
+      lastScanFailed = false;
+      lastScanError = '';
       lastSync = result.checked_at;
       if (manual || syncRevision!==result.revision) {
         await load();
@@ -701,6 +770,7 @@ async function scanDay(manual=false) {
     } catch (error) {
       if (day()!==selectedDay || syncRequest!==promise) return;
       lastScanOk = false;
+      lastScanError = error.message || '';
       syncStatus(`${lastSync ? `上次同步 ${lastSync.slice(11,19)} · ` : ''}同步失败：${error.message}${$('auto-scan').checked ? ' · 将自动重试' : ''}`,true);
     } finally {
       if (syncRequest===promise) syncRequest = null;
@@ -1169,6 +1239,8 @@ async function deletePhase(phase) {
 
 for (const tab of document.querySelectorAll('.tab')) tab.onclick = ()=>showView(tab.dataset.view);
 for (const button of document.querySelectorAll('[data-close]')) button.onclick = ()=>$(button.dataset.close).close();
+$('banner-connect').onclick = ()=>$('connection').click();
+$('banner-retry').onclick = guard(()=>scanDay(true));
 for (const field of document.querySelectorAll('.filter')) field.onchange = guard(load);
 $('phase_scope').onchange = guard(load);
 for (const id of ['phase_single_id','phase_start_id','phase_end_id']) $(id).onchange = guard(load);

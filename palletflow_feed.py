@@ -301,6 +301,11 @@ def snapshot(db, day, root):
             # Job-level completion cannot establish that an individual action succeeded.
             if status in ('running', 'stopping') and execution.get('current_task_id') not in (None, task_id):
                 status = 'completed'
+            execution_failed_here = (status in ('failed', 'interrupted') and (
+                (execution.get('mode') == 'task' and execution.get('task_id') == task_id)
+                or execution.get('current_task_id') == task_id))
+            if execution_failed_here and execution.get('error'):
+                errors.append(str(execution['error'])[:500])
             pick, place = (operation(actions.get(name), status) for name in ('execute_pick', 'execute_place'))
             if place['status'] != '成功' and errors:
                 result = place.setdefault('result', {})
@@ -308,7 +313,8 @@ def snapshot(db, day, root):
             digest = hashlib.sha256(json.dumps([execution_id, task_id]).encode()).hexdigest()[:32]
             name = f'{started:%H-%M-%S-%f}_pf_{digest}'
             rows[name] = {'started_at': started.isoformat(), 'task': task, 'pick': pick, 'place': place,
-                          'paths': sorted(paths), 'palletflow': True, 'recording_ids': sorted(recording_ids)}
+                          'paths': sorted(paths), 'palletflow': True, 'recording_ids': sorted(recording_ids),
+                          **({'step_failed': True} if errors else {})}
     return rows
 
 

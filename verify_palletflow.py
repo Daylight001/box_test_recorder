@@ -262,3 +262,55 @@ class PalletFlowTests(unittest.TestCase):
             self.assertIn('/'.join(GRASP_SEL), manifest)
             self.assertIn('/'.join(HOLD_VER), manifest)
             self.assertIn('/'.join(PLACE_VER), manifest)
+
+    def test_intermediate_step_failure_and_deadline_auto_capture_anomaly(self):
+        root = PurePosixPath('/ssd/upper-manager/data/vision_io/palletflow')
+        with sqlite3.connect(':memory:') as db:
+            db.executescript('CREATE TABLE executions(id, job_id, status, payload);'
+                             'CREATE TABLE traces(seq INTEGER PRIMARY KEY, execution_id, payload);')
+            # Case 1: place_adjust_waist fails with deadline exceeded + execution error has chassis cancel
+            db.execute('INSERT INTO executions VALUES (?,?,?,?)', (
+                'exec-deadline', 'job', 'failed', json.dumps({
+                    'mode': 'queue', 'status': 'failed', 'current_task_id': 'A-B-0010',
+                    'started_at': f'{DAY}T08:07:06+00:00', 'finished_at': f'{DAY}T08:08:02+00:00',
+                    'error': '外部服务调用失败。\n原因：任务在 place_adjust_waist 步骤失败（external_service_error）：底盘任务执行失败：底盘任务已取消',
+                })))
+            db.execute('INSERT INTO traces(execution_id,payload) VALUES (?,?)', ('exec-deadline', json.dumps({
+                'task_id': 'A-B-0010', 'step_name': 'execute_pick', 'status': 'success',
+                'timestamp': f'{DAY}T08:07:10+00:00', 'result': {'message': '拆垛抓取完成'},
+            })))
+            db.execute('INSERT INTO traces(execution_id,payload) VALUES (?,?)', ('exec-deadline', json.dumps({
+                'task_id': 'A-B-0010', 'step_name': 'place_adjust_waist', 'status': 'failed',
+                'timestamp': f'{DAY}T08:07:50+00:00',
+                'error': '持箱调腰失败：持箱联动 双臂 failed: Command execution exceeded its deadline',
+            })))
+
+            # Case 2: transit_to_place fails with chassis cancellation only
+            db.execute('INSERT INTO executions VALUES (?,?,?,?)', (
+                'exec-chassis', 'job', 'failed', json.dumps({
+                    'mode': 'queue', 'status': 'failed', 'current_task_id': 'A-B-0011',
+                    'started_at': f'{DAY}T08:09:00+00:00', 'finished_at': f'{DAY}T08:09:20+00:00',
+                })))
+            db.execute('INSERT INTO traces(execution_id,payload) VALUES (?,?)', ('exec-chassis', json.dumps({
+                'task_id': 'A-B-0011', 'step_name': 'execute_pick', 'status': 'success',
+                'timestamp': f'{DAY}T08:09:05+00:00', 'result': {'message': '拆垛抓取完成'},
+            })))
+            db.execute('INSERT INTO traces(execution_id,payload) VALUES (?,?)', ('exec-chassis', json.dumps({
+                'task_id': 'A-B-0011', 'step_name': 'transit_to_place', 'status': 'failed',
+                'timestamp': f'{DAY}T08:09:18+00:00',
+                'error': '底盘任务执行失败：底盘任务已取消',
+            })))
+
+            rows = snapshot(db, DAY, root)
+            records = sorted((source_record(DAY, k, v) for k, v in rows.items()), key=lambda r: r['task_number'])
+            self.assertEqual(len(records), 2)
+            self.assertEqual(records[0]['pick_status'], '成功')
+            self.assertEqual(records[0]['place_status'], '未执行')
+            self.assertEqual(records[0]['outcome'], '执行异常')
+            self.assertEqual(records[0]['issue'], '步骤超时')
+            self.assertIn('place_adjust_waist', records[0]['description'])
+            self.assertIn('底盘任务执行失败', records[0]['description'])
+
+            self.assertEqual(records[1]['outcome'], '执行异常')
+            self.assertEqual(records[1]['issue'], '底盘任务执行失败')
+            self.assertIn('transit_to_place', records[1]['description'])
