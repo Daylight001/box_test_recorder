@@ -27,6 +27,7 @@ let perceptionKey;
 const photoFlags = new Map();
 const removedFieldPhotos = new Set();
 let robotEvidenceItems = [];
+let robotEvidenceLoading = false;
 let robotEvidenceSelected = new Set();
 let robotEvidenceCategories = new Set();
 let robotEvidenceTimer, robotEvidenceRequest = 0;
@@ -78,11 +79,52 @@ async function request(path, payload, upload=false) {
 }
 const api = async (path,payload,upload) => (await request(path,payload,upload)).json();
 
+let noticeTimer = null;
 function notice(message='', error=false, where='notice') {
   const element = $(where);
   element.textContent = message;
   element.hidden = !message;
   element.classList.toggle('error',error);
+  if (where === 'notice') {
+    clearTimeout(noticeTimer);
+    const toast = Boolean(message && !error);
+    element.classList.toggle('toast', toast);
+    if (toast) {
+      noticeTimer = setTimeout(()=>{
+        if (element.textContent === message && !element.classList.contains('error')) {
+          element.hidden = true;
+          element.classList.remove('toast');
+        }
+      }, 3200);
+    }
+  }
+}
+
+function logTone(status) {
+  if (!status || status === '未记录' || status === '未知') return 'pend';
+  if (/成功|success/i.test(status)) return 'ok';
+  if (/失败|中断|fail/i.test(status)) return 'fail';
+  return 'warn';
+}
+
+function logStatusHtml(pick, place) {
+  return `<span class="log-status"><span class="log-seg ${logTone(pick)}"><i class="log-dot" aria-hidden="true"></i>${html(pick)}</span><span class="log-sep">/</span><span class="log-seg ${logTone(place)}"><i class="log-dot" aria-hidden="true"></i>${html(place)}</span></span>`;
+}
+
+function syncFilterIndicators() {
+  const currentMode = $('mode').value;
+  for (const btn of document.querySelectorAll('[data-quick-mode]')) {
+    btn.classList.toggle('active', btn.dataset.quickMode === currentMode);
+  }
+  const advancedIds = ['mode','route','color','issue','pick_method','place_method'];
+  const advancedCount = advancedIds.filter(id => $(id)?.value).length;
+  const badge = $('active-filter-count');
+  if (badge) {
+    badge.textContent = String(advancedCount);
+    badge.hidden = advancedCount === 0;
+  }
+  const totalActive = [...document.querySelectorAll('.filter')].filter(el => el.value).length + ($('phase_scope').value !== 'all' ? 1 : 0);
+  $('clear-filters').hidden = totalActive === 0;
 }
 
 function guard(callback, where='notice') {
@@ -140,18 +182,29 @@ function render() {
   }
   $('record_usage').disabled = !opt.record_usage;
   const scopeTotals = state.scope_totals || state.all_totals;
-  const rate = scopeTotals['到位率'].split(' · ')[1];
-  $('kpi-scope-note').textContent = `统计范围：${state.stage_scope_label || '全部阶段'}；下方其他筛选只影响测试明细。`;
-  $('kpis').innerHTML = `<div class="kpi lead"><span>正式测试放置到位率</span><strong>${html(rate)}</strong><small title="只算正式测试中已判定到位或未到位的记录">到位 ÷（到位＋未到位）</small></div>`
+  const rateParts = scopeTotals['到位率'].split(' · ');
+  const rate = rateParts[1] || scopeTotals['到位率'];
+  const judged = Number(scopeTotals['放置成功'] || 0) + Number(scopeTotals['放置失败'] || 0);
+  const ratePct = judged ? Math.round((Number(scopeTotals['放置成功'] || 0) / judged) * 10000) / 100 : 0;
+  $('kpi-scope-note').textContent = `统计范围：${state.stage_scope_label || '全部阶段'}（变更阶段范围会影响下方概况，明细筛选仅影响表格）`;
+  $('kpis').innerHTML = `<div class="kpi lead"><span>正式测试放置到位率</span><strong>${html(rate)}</strong><small title="只算正式测试中已判定到位或未到位的记录">${judged ? `${scopeTotals['放置成功']} / ${judged} 判定` : '暂无已判定记录'}</small><meter class="kpi-meter" min="0" max="100" value="${ratePct}" aria-label="正式测试放置到位率"></meter></div>`
     + ['总记录','纳入统计','不计入统计','待确认','放置成功','放置失败',
       opt.record_usage ? '执行异常合计' : '执行异常'].map(key=>{
+      const val = Number(scopeTotals[key] || 0);
+      const groupStart = key === '待确认' ? ' kpi-group-start' : '';
+      const tone = val === 0 ? ' kpi-zero'
+        : key === '放置成功' ? ' kpi-ok'
+        : key === '放置失败' ? ' kpi-fail'
+        : key.startsWith('执行异常') ? ' kpi-warn'
+        : key === '待确认' ? ' kpi-pend' : '';
       if (key==='不计入统计') {
         const stats = scopeTotals;
         const breakdown = opt.record_usage
           ? ` title="${html(`调试 ${stats['调试记录']} 条 · 历史排除待核实 ${stats['历史排除']} 条`)}"` : '';
-        return `<div class="kpi"${breakdown}><span>未纳入正式统计</span><strong>${html(stats[key])}</strong></div>`;
+        return `<div class="kpi${tone}"${breakdown}><span>未纳入正式</span><strong>${html(stats[key])}</strong></div>`;
       }
-      return `<div class="kpi"><span>${html(key==='纳入统计' ? '正式测试记录' : outcomeLabel(key))}</span><strong>${html(scopeTotals[key])}</strong></div>`;
+      const label = key === '纳入统计' ? '正式测试' : key === '执行异常合计' ? '执行异常' : outcomeLabel(key);
+      return `<div class="kpi${groupStart}${tone}"><span>${html(label)}</span><strong>${html(scopeTotals[key])}</strong></div>`;
     }).join('');
   $('record-count').textContent = `显示 ${state.rows.length} / ${scopeTotals['总记录']} 条`;
   selectOptions($('mode'),opt.modes.filter(mode=>mode!=='放置错误').map(mode=>[mode,outcomeLabel(mode)]),'全部');
@@ -185,21 +238,27 @@ function render() {
   }
   $('records').innerHTML = [...state.rows].reverse().map(r=>{
     const style = r.outcome==='放置成功' ? 'pass' : r.outcome==='放置失败' ? 'fail' : r.outcome==='执行异常' ? 'warn' : '';
+    const pending = r.outcome === '待确认';
     const title = [r.issue,r.direction,r.description,r.source_warning].filter(Boolean).join(' · ');
-    return `<tr data-record="${r.id}" class="record-row"><td class="seq">${r.seq}</td><td class="time" title="${html(r.occurred)}">${html(r.occurred.slice(11,19))}</td><td><b class="task">${html(r.task_number || '—')}</b></td>
+    return `<tr data-record="${r.id}" class="record-row${pending ? ' is-pending' : ''}"><td class="seq">${r.seq}</td><td class="time" title="${html(r.occurred)}">${html(r.occurred.slice(11,19))}</td><td><span class="task">${html(r.task_number || '—')}</span></td>
       <td class="slots">${html(r.pick_slot || '—')} <span>→</span> ${html(r.place_slot || '—')}</td>
       <td>${html(r.pick_method || '—')}</td><td>${html(r.place_method || '—')}</td><td>${html(r.color)}</td>
-      <td title="${html(title)}"><span class="tag ${style}">${html(outcomeLabel(r.outcome))}</span>${r.excluded ? ` <span class="tag">${html(usageLabels[r.record_usage] || usageLabels.legacy)}</span>` : ''}${recordIssueLabel(r) && r.outcome!=='待确认' ? ` <small>${html(recordIssueLabel(r))}</small>` : ''}</td>
-      <td class="note">${html(r.pick_status)} / ${html(r.place_status)}</td><td class="note">${html(r.phase)}</td>
-      <td><button class="record-link" aria-label="编辑第 ${r.seq} 条记录" title="编辑第 ${r.seq} 条记录">${r.outcome==='待确认'?'确认':'编辑'}</button></td></tr>`;
+      <td title="${html(title)}"><span class="tag ${style}">${html(outcomeLabel(r.outcome))}</span>${r.excluded ? ` <span class="tag tag-usage">${html(usageLabels[r.record_usage] || usageLabels.legacy)}</span>` : ''}${recordIssueLabel(r) && !pending ? ` <small>${html(recordIssueLabel(r))}</small>` : ''}</td>
+      <td>${logStatusHtml(r.pick_status, r.place_status)}</td><td class="note">${html(r.phase)}</td>
+      <td><button type="button" class="record-link${pending ? ' is-confirm' : ''}" aria-label="编辑第 ${r.seq} 条记录" title="编辑第 ${r.seq} 条记录">${pending ? '确认' : '编辑'}</button></td></tr>`;
   }).join('');
+  syncFilterIndicators();
   renderGroups();
 }
 
 function renderGroups() {
   const groups = state.groups.filter(g=>g.dimension===$('dimension').value);
   $('stats-note').textContent = `当前范围 ${state.stats['总记录']} 条 · 正式测试 ${state.stats['纳入统计']} 条 · 正式测试放置到位率 ${state.stats['到位率']}`;
-  $('groups').innerHTML = groups.map((g,i)=>`<tr><td>${html(g.group)}</td>${['总记录','抓取成功','已放置','放置错误','执行异常','待确认','到位率'].map(k=>`<td>${html(g[k])}</td>`).join('')}<td><button data-group="${i}">查看明细</button></td></tr>`).join('');
+  $('groups').innerHTML = groups.map((g,i)=>{
+    const pctMatch = /([\d.]+)%/.exec(String(g['到位率'] || ''));
+    const pct = pctMatch ? Number(pctMatch[1]) : 0;
+    return `<tr><td>${html(g.group)}</td>${['总记录','抓取成功','已放置','放置错误','执行异常','待确认'].map(k=>`<td class="num">${html(g[k])}</td>`).join('')}<td class="num"><span class="rate-cell">${html(g['到位率'])}${pctMatch ? `<meter class="rate-meter" min="0" max="100" value="${pct}" aria-label="到位率"></meter>` : ''}</span></td><td><button type="button" data-group="${i}">查看明细</button></td></tr>`;
+  }).join('');
 }
 
 async function load() {
@@ -1114,6 +1173,35 @@ for (const field of document.querySelectorAll('.filter')) field.onchange = guard
 $('phase_scope').onchange = guard(load);
 for (const id of ['phase_single_id','phase_start_id','phase_end_id']) $(id).onchange = guard(load);
 $('clear-filters').onclick = guard(async()=>{ document.querySelectorAll('.filter').forEach(el=>el.value=''); $('phase_scope').value='all'; await load(); });
+$('quick-mode-tabs').onclick = guard(async event => {
+  const btn = event.target.closest('[data-quick-mode]');
+  if (!btn) return;
+  $('mode').value = btn.dataset.quickMode;
+  await load();
+});
+$('more-filters-toggle').onclick = () => {
+  const panel = $('more-filters-panel');
+  const open = panel.hidden;
+  panel.hidden = !open;
+  $('more-filters-toggle').setAttribute('aria-expanded', String(open));
+};
+(function initDensity() {
+  const saved = localStorage.getItem('box-table-density') || 'comfortable';
+  const apply = mode => {
+    document.body.dataset.density = mode;
+    const btn = $('density-toggle');
+    if (btn) {
+      btn.setAttribute('aria-pressed', String(mode === 'compact'));
+      btn.textContent = mode === 'compact' ? '舒适视图' : '紧凑视图';
+    }
+  };
+  apply(saved);
+  $('density-toggle').onclick = () => {
+    const next = document.body.dataset.density === 'compact' ? 'comfortable' : 'compact';
+    localStorage.setItem('box-table-density', next);
+    apply(next);
+  };
+})();
 $('day').onchange = guard(async()=>{ $('phase_scope').value='all'; lastSync=null; syncRevision=null; await load();
   if (state.server_robot) { if (state.connection.selected) await api('/api/scan',{day:day()}); }
   else if (!shared && $('auto-scan').checked) await scanDay();
@@ -1468,22 +1556,61 @@ function evidenceSelection() {
   return [...robotEvidenceSelected];
 }
 
+let robotEvidenceVisible = [];
+let robotEvidenceFocused = 0;
+
+function evidenceImageUrl(item) {
+  return `/robot-image?${new URLSearchParams({day:day(),id:current,path:item.path,profile:state.profile,
+    ...(state.server_robot ? {robot_profile:state.profile} : {}), ...(item.nearby ? {nearby:'1'} : {})})}`;
+}
+
+function renderEvidencePreview() {
+  const pane = $('robot-evidence-preview');
+  const item = robotEvidenceVisible[robotEvidenceFocused];
+  for (const card of $('robot-evidence-list').querySelectorAll('.evidence-card')) {
+    card.classList.toggle('focused', Number(card.dataset.evidenceIndex) === robotEvidenceFocused);
+  }
+  if (!item) {
+    pane.innerHTML = '<div class="evidence-preview-empty muted">点击任意缩略图在此查看大图，支持键盘 ← / → 切换。</div>';
+    return;
+  }
+  const url = evidenceImageUrl(item);
+  const checked = robotEvidenceSelected.has(item.path);
+  pane.innerHTML = `<div class="evidence-preview-stage"><img src="${html(url)}" alt="${html(item.name)}"></div>
+    <div class="evidence-preview-meta">
+      <strong>${html(item.category_label)}${item.nearby ? ' · 待核对（仅预览）' : ''}</strong>
+      <code>${html(item.name)}</code>
+      <span class="muted">${html(item.attempt || '')} · 第 ${robotEvidenceFocused + 1} / ${robotEvidenceVisible.length} 张</span>
+    </div>
+    <div class="evidence-preview-actions">
+      <div class="actions">
+        <button type="button" data-preview-step="-1" ${robotEvidenceFocused <= 0 ? 'disabled' : ''}>← 上一张</button>
+        <button type="button" data-preview-step="1" ${robotEvidenceFocused >= robotEvidenceVisible.length - 1 ? 'disabled' : ''}>下一张 →</button>
+        ${item.nearby ? '' : `<button type="button" data-preview-toggle="${html(item.path)}" class="${checked ? 'primary' : ''}">${checked ? '已勾选' : '勾选此图'}</button>`}
+      </div>
+      <a href="${html(url)}" target="_blank" rel="noopener">新标签页打开原图</a>
+    </div>`;
+}
+
 function renderEvidenceCatalog(items) {
   robotEvidenceItems = items || [];
   renderEvidenceCategories();
   const keyword = $('robot-evidence-filter').value.trim().toLowerCase();
   const visible = robotEvidenceItems.filter(item=>(!robotEvidenceCategories.size || robotEvidenceCategories.has(item.category))
     && (!keyword || `${item.name} ${item.path}`.toLowerCase().includes(keyword)));
+  robotEvidenceVisible = visible;
+  if (robotEvidenceFocused >= visible.length) robotEvidenceFocused = Math.max(0, visible.length - 1);
   const list = $('robot-evidence-list');
   list.innerHTML = visible.length ? visible.map((item,index)=>{
-    const url = `/robot-image?${new URLSearchParams({day:day(),id:current,path:item.path,profile:state.profile})}`;
-    return `<article class="evidence-card" data-evidence-category="${html(item.category)}">
-      <label><input type="checkbox" data-evidence-path="${html(item.path)}" ${robotEvidenceSelected.has(item.path)?'checked':''}><span>${html(item.category_label)}</span></label>
-      <a href="${html(url)}" target="_blank" rel="noopener"><img src="${html(url)}" alt="${html(item.name)}" loading="lazy"></a>
+    const url = evidenceImageUrl(item);
+    return `<article class="evidence-card${robotEvidenceSelected.has(item.path)?' selected':''}${index===robotEvidenceFocused?' focused':''}" data-evidence-category="${html(item.category)}" data-evidence-index="${index}">
+      <label><input type="checkbox" data-evidence-path="${html(item.path)}" ${robotEvidenceSelected.has(item.path)?'checked':''} ${item.nearby?'disabled':''}><span>${html(item.category_label)}${item.nearby?' · 待核对':''}</span></label>
+      <img src="${html(url)}" alt="${html(item.name)}" loading="lazy">
       <small>${html(item.name)}<br>${html(item.attempt)}</small>
     </article>`;
   }).join('') : `<p class="muted">${robotEvidenceItems.length ? '没有匹配文件名的图片。' : '当前测试没有找到可读取的机器人图片。'}</p>`;
-  $('robot-evidence-count').textContent = `候选 ${robotEvidenceItems.length} 张，当前显示 ${visible.length} 张，已选 ${robotEvidenceSelected.size} 张`;
+  $('robot-evidence-count').textContent = `候选 ${robotEvidenceItems.length} 张 · 显示 ${visible.length} 张 · 已选 ${robotEvidenceSelected.size} 张`;
+  renderEvidencePreview();
 }
 
 function renderEvidenceCategories() {
@@ -1493,12 +1620,15 @@ function renderEvidenceCategories() {
     ['perc-grasp','抓取感知'],['grasp-selection','抓取选框'],['hold-verification','持箱复核'],['perc-place','放置感知'],
     ['place-selection','放置选框'],['place-verification','放箱复核'],['pallet-corners','托盘角点'],['pallet-pattern','托盘纹理'],
   ];
-  const counts = new Map(order.map(([category])=>[category,0]));
-  for (const item of robotEvidenceItems) counts.set(item.category,(counts.get(item.category) || 0) + 1);
+  const counts = new Map(), nearby = new Map();
+  for (const item of robotEvidenceItems) {
+    const group = item.nearby ? nearby : counts;
+    group.set(item.category,(group.get(item.category) || 0) + 1);
+  }
   $('robot-evidence-categories').innerHTML = order.map(([category,defaultLabel])=>{
     const count = counts.get(category) || 0;
     const label = labels.get(category) || defaultLabel;
-    return `<button type="button" class="evidence-category-filter ${robotEvidenceCategories.has(category)?'selected':''}" data-evidence-category-filter="${html(category)}" ${count?'':'disabled'}>${html(label)}<small>${html(category)} · ${count} 张</small></button>`;
+    return `<button type="button" class="evidence-category-filter ${robotEvidenceCategories.has(category)?'selected':''}" data-evidence-category-filter="${html(category)}" ${count || nearby.get(category)?'':'disabled'}>${html(label)}<small>${html(category)} · 已关联 ${count} 张${nearby.get(category) ? ` · 待核对 ${nearby.get(category)} 张` : ''}</small></button>`;
   }).join('');
 }
 
@@ -1510,14 +1640,19 @@ function refreshEvidenceCount() {
 }
 
 async function loadEvidenceCatalog(quiet=false) {
+  if (quiet && robotEvidenceLoading) return;
+  robotEvidenceLoading = true;
+  const includeNearby = $('robot-evidence-nearby').checked;
   const ticket = ++robotEvidenceRequest;
   if (!quiet) $('robot-evidence-count').textContent = '正在刷新图片目录…';
   try {
-    const result = await api('/api/robot-evidence-catalog',{day:day(),profile:state.profile,id:current});
+    const result = await api('/api/robot-evidence-catalog',{day:day(),profile:state.profile,id:current,nearby:includeNearby});
     if (ticket!==robotEvidenceRequest || !$('robot-evidence-dialog').open) return;
-    renderEvidenceCatalog(result.items);
+    renderEvidenceCatalog([...result.items, ...(result.nearby || []).map(item=>({...item,nearby:true}))]);
   } catch (error) {
     if (!quiet) notice(error.message,true,'robot-evidence-notice');
+  } finally {
+    if (ticket===robotEvidenceRequest) robotEvidenceLoading = false;
   }
 }
 
@@ -1525,8 +1660,12 @@ $('robot-evidence').onclick = guard(async()=>{
   robotEvidenceSelected = new Set();
   robotEvidenceCategories = new Set();
   $('robot-evidence-filter').value = '';
+  $('robot-evidence-nearby').checked = false;
+  renderEvidenceCatalog([]);
+  notice('',false,'robot-evidence-notice');
   $('robot-evidence-dialog').showModal();
   await loadEvidenceCatalog();
+  if (!$('robot-evidence-dialog').open) return;
   clearInterval(robotEvidenceTimer);
   robotEvidenceTimer = setInterval(()=>{
     if ($('robot-evidence-auto').checked && $('robot-evidence-dialog').open) void loadEvidenceCatalog(true);
@@ -1538,7 +1677,61 @@ $('robot-evidence-list').onchange = event=>{
   if (input.checked) robotEvidenceSelected.add(input.dataset.evidencePath);
   else robotEvidenceSelected.delete(input.dataset.evidencePath);
   refreshEvidenceCount();
+  renderEvidencePreview();
 };
+$('robot-evidence-list').onclick = event=>{
+  const card = event.target.closest('.evidence-card');
+  if (!card) return;
+  robotEvidenceFocused = Number(card.dataset.evidenceIndex) || 0;
+  renderEvidencePreview();
+};
+$('robot-evidence-preview').onclick = event=>{
+  const stepBtn = event.target.closest('[data-preview-step]');
+  if (stepBtn) {
+    const next = robotEvidenceFocused + Number(stepBtn.dataset.previewStep);
+    if (next >= 0 && next < robotEvidenceVisible.length) {
+      robotEvidenceFocused = next;
+      renderEvidencePreview();
+    }
+    return;
+  }
+  const toggleBtn = event.target.closest('[data-preview-toggle]');
+  if (toggleBtn) {
+    const path = toggleBtn.dataset.previewToggle;
+    if (robotEvidenceSelected.has(path)) robotEvidenceSelected.delete(path);
+    else robotEvidenceSelected.add(path);
+    const box = $('robot-evidence-list').querySelector(`input[data-evidence-path="${CSS.escape(path)}"]`);
+    if (box) box.checked = robotEvidenceSelected.has(path);
+    refreshEvidenceCount();
+    renderEvidencePreview();
+  }
+};
+$('robot-evidence-dialog').addEventListener('keydown', event=>{
+  if (event.target.matches('input[type="search"], textarea')) return;
+  if (event.key === 'ArrowRight' && robotEvidenceFocused < robotEvidenceVisible.length - 1) {
+    event.preventDefault();
+    robotEvidenceFocused += 1;
+    renderEvidencePreview();
+  } else if (event.key === 'ArrowLeft' && robotEvidenceFocused > 0) {
+    event.preventDefault();
+    robotEvidenceFocused -= 1;
+    renderEvidencePreview();
+  } else if (event.key === ' ' && !event.target.matches('button, input, a')) {
+    const item = robotEvidenceVisible[robotEvidenceFocused];
+    if (item && !item.nearby) {
+      event.preventDefault();
+      if (robotEvidenceSelected.has(item.path)) robotEvidenceSelected.delete(item.path);
+      else robotEvidenceSelected.add(item.path);
+      const box = $('robot-evidence-list').querySelector(`input[data-evidence-path="${CSS.escape(item.path)}"]`);
+      if (box) box.checked = robotEvidenceSelected.has(item.path);
+      refreshEvidenceCount();
+      renderEvidencePreview();
+    }
+  } else if (event.key === 'Enter' && !event.target.matches('button, a') && robotEvidenceSelected.size) {
+    event.preventDefault();
+    $('robot-evidence-save').click();
+  }
+});
 $('robot-evidence-filter').oninput = ()=>renderEvidenceCatalog(robotEvidenceItems);
 $('robot-evidence-categories').onclick = event=>{
   const button = event.target.closest('[data-evidence-category-filter]');
@@ -1548,8 +1741,17 @@ $('robot-evidence-categories').onclick = event=>{
   else robotEvidenceCategories.add(category);
   renderEvidenceCatalog(robotEvidenceItems);
 };
+$('robot-evidence-nearby').onchange = ()=>{
+  robotEvidenceCategories.clear();
+  if (!$('robot-evidence-nearby').checked) renderEvidenceCatalog(robotEvidenceItems.filter(item=>!item.nearby));
+  void loadEvidenceCatalog();
+};
 $('robot-evidence-refresh').onclick = guard(()=>loadEvidenceCatalog(),'robot-evidence-notice');
-$('robot-evidence-dialog').addEventListener('close',()=>clearInterval(robotEvidenceTimer));
+$('robot-evidence-dialog').addEventListener('close',()=>{
+  clearInterval(robotEvidenceTimer);
+  ++robotEvidenceRequest;
+  robotEvidenceLoading = false;
+});
 $('robot-evidence-save').onclick = guard(async()=>{
   const paths = evidenceSelection();
   if (!paths.length) throw new Error('请至少选择一张机器人图片');
