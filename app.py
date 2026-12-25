@@ -30,7 +30,8 @@ from model import (DIRECTIONS, FAILURE_REASONS, FILTERS, ISSUES, MODES, OUTCOMES
 from reports import BASE_MIME, build_export
 import palletflow
 from delivery import MAX_UPLOAD, Deliveries, delivery_evidence, package, selection
-from robot_data import Jobs, LocalSource, RecordSync, download, fetch_photos, read_limited, robot, robot_snapshot, save_image, photo_color_hint
+from robot_data import (Jobs, LocalSource, RecordSync, download, fetch_photos, photo_color_hint,
+                        probe_robot_connection, read_limited, robot, robot_snapshot, save_image)
 
 STATIC = Path(__file__).resolve().parent / 'static'
 
@@ -297,6 +298,31 @@ class Application:
                 self.folder_lock.release()
         if path == '/api/download-folders':
             return directory_listing(payload.get('path'))
+        if path == '/api/connection-probe':
+            if self.replay:
+                raise ValueError('回放模式不使用机器人连接')
+            raw_root = str(payload.get('root', '')).strip()
+            endpoint = Endpoint.parse({
+                'host': payload.get('host', ''),
+                'user': payload.get('user', ''),
+                'port': payload.get('port', 22),
+                'root': raw_root if raw_root.startswith('/') and raw_root != '/' else '/tmp',
+                'scan_mode': 'ssh',
+                'data_format': 'legacy',
+            })
+            supplied = str(payload.get('password', ''))
+            password = supplied
+            if not password:
+                with self.connection_lock:
+                    target_key = str(payload.get('target_profile', '') or '')
+                    matched = self.connection.profiles.get(target_key) if target_key else None
+                    if matched and matched.host == endpoint.host and matched.user == endpoint.user and matched.port == endpoint.port:
+                        password = self.connection.remembered(matched) or ''
+                    if not password and self.connection.selected:
+                        cur = self.connection.endpoint
+                        if cur.host == endpoint.host and cur.user == endpoint.user and cur.port == endpoint.port:
+                            password = self.connection.password or ''
+            return probe_robot_connection(endpoint, password, raw_root)
         if path == '/api/scan':
             with self.connection_lock:
                 if not self.replay and self.connection.password is None:

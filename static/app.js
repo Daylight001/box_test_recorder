@@ -1181,13 +1181,18 @@ function openPeriod(phase=null) {
   form.elements.tray_rows.value = lastPhase.tray_rows ?? 3;
   form.elements.tray_cols.value = lastPhase.tray_cols ?? 3;
   form.elements.initial_pick.dataset.suggested = phase ? '__preserve_existing_layout__' : form.elements.initial_pick.value;
+  const isDefault = Boolean(phase && state.phases[0] && String(phase.id) === String(state.phases[0].id));
   $('phase-edit-note').hidden = !phase;
+  $('phase-edit-note').textContent = isDefault
+    ? '修改阶段名称会更新关联记录显示的阶段名；默认阶段生效时间固定为 00:00:00 且不可删除。'
+    : '修改阶段名称会更新关联记录显示的阶段名；修改生效时间不会自动调整已有记录的阶段归属。';
   $('phase-save').textContent = phase ? '保存修改' : '保存';
-  $('period-title').textContent = phase ? '编辑测试阶段' : '新建测试阶段';
+  $('period-title').textContent = isDefault ? '编辑默认阶段' : phase ? '编辑测试阶段' : '新建测试阶段';
   $('pick-methods').innerHTML = options([...new Set([...state.options.picks,...state.methods.pick_method])]);
   $('place-methods').innerHTML = options([...new Set([...state.options.places,...state.methods.place_method])]);
   form.elements.started.value = phase ? phase.started.slice(0,19)
     : day()===state.now.slice(0,10) ? localTimestamp() : `${day()}T12:00:00`;
+  form.elements.started.readOnly = isDefault;
   form.elements.name.value = phase?.name || '';
   form.elements.pick_method.value = phase?.pick_method || lastPhase.pick_method;
   form.elements.place_method.value = phase?.place_method || lastPhase.place_method;
@@ -1212,7 +1217,9 @@ function renderPhaseHelp() {
     <time>${html(phase.started.slice(11,19))}</time>
     <div><strong>${html(phase.name)}</strong><small>${html(phase.pick_method)} / ${html(phase.place_method)} · ${html(phase.tray_rows ?? 3)} 行 × ${html(phase.tray_cols ?? 3)} 列</small>
       <small>${html(phase.record_count || 0)} 条关联记录${phase.conditions?` · ${html(phase.conditions)}`:''}</small></div>
-    <div class="phase-actions">${index===0?'<span class="muted">默认阶段</span>':`<button type="button" data-phase-action="edit" data-phase-id="${phase.id}">编辑</button><button type="button" class="phase-delete" data-phase-action="delete" data-phase-id="${phase.id}">删除</button>`}</div>
+    <div class="phase-actions">${index===0
+      ? `<span class="muted">默认</span><button type="button" data-phase-action="edit" data-phase-id="${phase.id}">编辑</button>`
+      : `<button type="button" data-phase-action="edit" data-phase-id="${phase.id}">编辑</button><button type="button" class="phase-delete" data-phase-action="delete" data-phase-id="${phase.id}">删除</button>`}</div>
   </div>`).join('');
   notice('',false,'phase-help-notice');
 }
@@ -1278,25 +1285,76 @@ $('day').onchange = guard(async()=>{ $('phase_scope').value='all'; lastSync=null
   if (state.server_robot) { if (state.connection.selected) await api('/api/scan',{day:day()}); }
   else if (!shared && $('auto-scan').checked) await scanDay();
   else if (!shared) syncStatus('点击手动刷新读取所选日期'); });
+const connectionPresets = {
+  palletflow: {
+    user: 'test',
+    port: 22,
+    data_format: 'palletflow',
+    scan_mode: 'ssh',
+    root: '/ssd/upper-manager/data/vision_io/palletflow',
+  },
+  legacy: {
+    user: 'fiveages',
+    port: 22,
+    data_format: 'legacy',
+    scan_mode: 'ssh',
+    root: '/home/fiveages/Project/FiveAges/upper-manager/modules/grasp_and_place/execution_records',
+  },
+};
+
+function updateConnectionSummary(form, verified=null) {
+  const box = $('connection-summary');
+  if (!box) return;
+  const fmt = form.elements.data_format.value === 'palletflow' ? '新版 PalletFlow' : '旧版执行记录';
+  const root = form.elements.root.value.trim();
+  const port = form.elements.port.value || '22';
+  const scan = form.elements.data_format.value === 'palletflow' ? 'SSH' : (form.elements.scan_mode.value === 'sftp' ? 'SFTP' : 'SSH');
+  box.classList.toggle('is-ok', Boolean(verified && root));
+  box.classList.toggle('is-warn', !root);
+  if (!root) {
+    box.innerHTML = '尚未设置数据目录：填好 <strong>IP、账号、密码</strong> 后点 <strong>「测试并自动识别」</strong>，工具会自动找到格式和目录。';
+    return;
+  }
+  const prefix = verified ? `已通过连接测试${verified.latest_day ? `（最近数据 ${html(verified.latest_day)}）` : ''} · ` : '当前配置：';
+  box.innerHTML = `${prefix}<strong>${html(fmt)}</strong>（${html(scan)} · 端口 ${html(port)}）<br><code>${html(root)}</code>`;
+}
+
+function clearProbeCandidates() {
+  const box = $('probe-candidates');
+  if (box) { box.hidden = true; box.replaceChildren(); }
+}
+
 function fillConnection(profile) {
   const form = $('config-form');
   for (const key of ['host','port','user','root']) form.elements[key].value = profile[key];
-  form.elements.data_format.value = profile.data_format || 'legacy';
+  form.elements.data_format.value = profile.data_format || 'palletflow';
   form.elements.scan_mode.value = profile.scan_mode || 'ssh';
   updateScanModes(form);
   form.elements.password.value = '';
   form.elements.remember.checked = profile.remembered;
-  form.elements.password.placeholder = state.server_robot ? '留空使用服务器专用密钥或本次运行已验证的密码' : profile.remembered ? '留空沿用已保存密码' : '留空使用 SSH 密钥';
+  form.elements.password.placeholder = state.server_robot ? '留空使用服务器专用密钥或本次运行已验证的密码' : profile.remembered ? '留空沿用已保存密码' : '留空使用本机 SSH 密钥';
+  clearProbeCandidates();
+  updateConnectionSummary(form);
 }
 
 function updateScanModes(form) {
   const palletflow = form.elements.data_format.value === 'palletflow';
   form.elements.scan_mode.options[1].disabled = palletflow;
   if (palletflow) form.elements.scan_mode.value = 'ssh';
+  if ($('scan-mode-wrap')) $('scan-mode-wrap').hidden = palletflow || shared;
+  if ($('palletflow-scan-note')) $('palletflow-scan-note').hidden = !palletflow || shared;
+  form.elements.root.placeholder = palletflow
+    ? '例如 /ssd/upper-manager/data/vision_io/palletflow…'
+    : '例如 /home/fiveages/Project/FiveAges/upper-manager/modules/grasp_and_place/execution_records…';
+  updateConnectionSummary(form);
 }
 $('config-form').elements.data_format.onchange = event => updateScanModes(event.target.form);
+for (const name of ['port','root','scan_mode']) {
+  $('config-form').elements[name].addEventListener('input', event => updateConnectionSummary(event.target.form));
+  $('config-form').elements[name].addEventListener('change', event => updateConnectionSummary(event.target.form));
+}
 
-const emptyConnection = {host:'',port:22,user:'',root:'',remembered:false};
+const emptyConnection = {host:'',port:22,user:'',root:'',data_format:'palletflow',scan_mode:'ssh',remembered:false};
 const connectionLabel = profile => `${profile.user}@${profile.host}:${profile.port} · ${profile.root}`;
 const selectedConnection = () => state.connection.profiles.find(p=>p.key===$('connection-history').value);
 
@@ -1313,8 +1371,11 @@ $('connection').onclick = ()=>{
   $('remember-label').hidden = !state.connection.can_remember;
   $('server-connection-help').hidden = !state.server_robot;
   $('test-server-connection').hidden = !state.server_robot;
+  $('probe-connection').hidden = !!state.server_robot;
+  $('connection-presets').hidden = !!state.server_robot;
   $('delete-connection').hidden = !!state.server_robot;
   $('disconnect').hidden = !!state.server_robot;
+  $('connection-advanced').open = Boolean(state.server_robot);
   $('config-form').querySelector('[type=submit]').textContent = state.server_robot ? '保存并切换' : '保存并同步';
   if (isActive()) notice('下载或读图完成后即可切换机器人',false,'connection-notice');
   else notice(state.connection.warning,false,'connection-notice');
@@ -1325,6 +1386,100 @@ $('connection-history').onchange = ()=>{
   fillConnection(profile || emptyConnection);
   $('delete-connection').disabled = !profile;
 };
+$('connection-presets').onclick = event => {
+  const btn = event.target.closest('[data-preset]');
+  if (!btn) return;
+  const preset = connectionPresets[btn.dataset.preset];
+  if (!preset) return;
+  const form = $('config-form');
+  $('connection-history').value = '';
+  $('delete-connection').disabled = true;
+  if (!form.elements.user.value.trim() || ['test','fiveages'].includes(form.elements.user.value.trim())) {
+    form.elements.user.value = preset.user;
+  }
+  form.elements.port.value = preset.port;
+  form.elements.data_format.value = preset.data_format;
+  form.elements.scan_mode.value = preset.scan_mode;
+  form.elements.root.value = preset.root;
+  updateScanModes(form);
+  clearProbeCandidates();
+  notice('已套用模板：请填写机器人 IP 和密码后，点击「测试并自动识别」或「保存并同步」。', false, 'connection-notice');
+  form.elements.host.focus();
+};
+
+function renderProbeCandidates(candidates) {
+  const box = $('probe-candidates');
+  if (!candidates || candidates.length <= 1) {
+    clearProbeCandidates();
+    return;
+  }
+  const currentRoot = $('config-form').elements.root.value.trim();
+  box.innerHTML = `<small class="muted">检测到 ${candidates.length} 个可用目录，点选要使用的目录：</small>`
+    + candidates.map((item, idx)=>`<button type="button" class="probe-candidate${item.root===currentRoot?' selected':''}" data-probe-index="${idx}">
+      <strong>${item.data_format==='palletflow'?'新版 PalletFlow':'旧版执行记录'}${item.latest_day?` · 最近数据 ${html(item.latest_day)}`:' · 暂无日期数据'}</strong>
+      <small>${html(item.root)}</small>
+    </button>`).join('');
+  box.hidden = false;
+  box._items = candidates;
+}
+
+$('probe-candidates').onclick = event => {
+  const btn = event.target.closest('[data-probe-index]');
+  if (!btn) return;
+  const item = $('probe-candidates')._items?.[Number(btn.dataset.probeIndex)];
+  if (!item) return;
+  const form = $('config-form');
+  form.elements.data_format.value = item.data_format;
+  form.elements.scan_mode.value = item.scan_mode || 'ssh';
+  form.elements.root.value = item.root;
+  updateScanModes(form);
+  updateConnectionSummary(form, item);
+  renderProbeCandidates($('probe-candidates')._items);
+};
+
+$('probe-connection').onclick = guard(async()=>{
+  const form = $('config-form');
+  const host = form.elements.host.value.trim();
+  const user = form.elements.user.value.trim();
+  const port = Number(form.elements.port.value || 22);
+  if (!host || !user) {
+    if (!host) form.elements.host.focus(); else form.elements.user.focus();
+    throw new Error('请先填写机器人 IP 和 SSH 账号');
+  }
+  const btn = $('probe-connection');
+  const submit = form.querySelector('[type=submit]');
+  btn.disabled = true;
+  submit.disabled = true;
+  btn.textContent = '正在检测…';
+  clearProbeCandidates();
+  notice('正在连接机器人并自动识别数据格式与目录…', false, 'connection-notice');
+  try {
+    const result = await api('/api/connection-probe', {
+      host, user, port,
+      password: form.elements.password.value,
+      root: form.elements.root.value.trim(),
+      target_profile: $('connection-history').value,
+    });
+    if (result.recommended) {
+      const rec = result.recommended;
+      form.elements.data_format.value = rec.data_format;
+      form.elements.scan_mode.value = rec.scan_mode || 'ssh';
+      form.elements.root.value = rec.root;
+      updateScanModes(form);
+      updateConnectionSummary(form, rec);
+      renderProbeCandidates(result.candidates);
+      notice(`连接成功！已自动识别为「${rec.data_format==='palletflow'?'新版 PalletFlow':'旧版执行记录'}」，点「保存并同步」即可开始使用。`, false, 'connection-notice');
+    } else {
+      $('connection-advanced').open = true;
+      updateConnectionSummary(form);
+      notice('SSH 连接成功，但未在常见位置找到测试数据目录。请在下方「高级设置」中手动填写执行记录父目录。', true, 'connection-notice');
+    }
+  } finally {
+    btn.disabled = false;
+    submit.disabled = false;
+    btn.textContent = '测试并自动识别';
+  }
+}, 'connection-notice');
 
 async function serverConnection(action) {
   const form = $('config-form');
@@ -1478,9 +1633,19 @@ $('jobbar').onclick = guard(async event=>{
     await startJob(legacyRetry ? '/api/retry-download' : '/api/download-control',{job,action});
   }
 });
+$('config-form').addEventListener('invalid', event => {
+  if ($('connection-advanced').contains(event.target)) $('connection-advanced').open = true;
+}, true);
 $('config-form').onsubmit = guard(async event=>{
   event.preventDefault();
-  if (state.server_robot) return serverConnection('save');
+  if (state.server_robot) {
+    if (!$('config-form').elements.root.value.trim()) {
+      $('connection-advanced').open = true;
+      $('config-form').elements.root.focus();
+      throw new Error('请填写执行记录父目录');
+    }
+    return serverConnection('save');
+  }
   if (isActive()) throw new Error('请等下载或读图结束后再切换机器人');
   const form = event.target;
   const submit = form.querySelector('[type=submit]');
@@ -1489,6 +1654,27 @@ $('config-form').onsubmit = guard(async event=>{
   const wasEnabled = auto.checked;
   auto.checked = false;
   try {
+    if (!form.elements.root.value.trim()) {
+      notice('正在自动识别机器人数据格式与目录…', false, 'connection-notice');
+      const probed = await api('/api/connection-probe', {
+        host: form.elements.host.value.trim(),
+        user: form.elements.user.value.trim(),
+        port: Number(form.elements.port.value || 22),
+        password: form.elements.password.value,
+        root: '',
+        target_profile: $('connection-history').value,
+      });
+      if (!probed.recommended) {
+        $('connection-advanced').open = true;
+        form.elements.root.focus();
+        throw new Error('SSH 连接成功，但未自动找到数据目录，请在「高级设置」中手动填写执行记录父目录');
+      }
+      form.elements.data_format.value = probed.recommended.data_format;
+      form.elements.scan_mode.value = probed.recommended.scan_mode || 'ssh';
+      form.elements.root.value = probed.recommended.root;
+      updateScanModes(form);
+      updateConnectionSummary(form, probed.recommended);
+    }
     if (syncRequest) await syncRequest;
     const entries=Object.fromEntries(new FormData(form));
     await api('/api/connection',{...entries,remember:form.elements.remember.checked});

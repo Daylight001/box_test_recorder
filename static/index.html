@@ -230,7 +230,7 @@
 </div></dialog>
 <dialog id="phase-help-dialog" aria-labelledby="phase-help-heading"><div class="dialog-body compact">
   <div class="dialog-head"><h2 id="phase-help-heading">测试阶段</h2><button type="button" class="close" data-close="phase-help-dialog" aria-label="关闭">×</button></div>
-  <p>阶段用于在同一天内区分测试条件。新入库记录按记录时间选择当时已生效的阶段，并带出默认拆码方式。自建阶段可以编辑或删除；删除已关联记录的阶段时，需要先选择这些记录转入的阶段。</p>
+  <p>阶段用于在同一天内区分测试条件。新入库记录按记录时间选择当时已生效的阶段，并带出默认拆码方式。所有阶段均可编辑；默认阶段生效时间固定为 00:00:00 且不可删除；删除已关联记录的自建阶段时，需要先选择这些记录转入的阶段。</p>
   <div id="phase-help-list" class="phase-guide"></div>
   <div id="phase-help-notice" class="notice" hidden aria-live="polite"></div>
   <div class="dialog-footer actions"><button type="button" data-close="phase-help-dialog">关闭</button></div>
@@ -332,22 +332,45 @@
   <div class="dialog-footer actions"><button type="button" data-close="robot-evidence-dialog">取消</button><button type="button" id="robot-evidence-save" class="primary">加入测试记录</button></div>
 </div></dialog>
 <dialog id="config-dialog"><form id="config-form" class="dialog-body compact">
-  <div class="dialog-head"><h2>机器人连接</h2><button type="button" class="close" data-close="config-dialog" aria-label="关闭">×</button></div>
+  <div class="dialog-head">
+    <div>
+      <h2>机器人连接</h2>
+      <small class="muted">首次连接只需填写 IP、账号和密码，再点「测试并自动识别」即可。</small>
+    </div>
+    <button type="button" class="close" data-close="config-dialog" aria-label="关闭">×</button>
+  </div>
   <p id="server-connection-help" class="muted" hidden>由 Ubuntu 服务器同步记录。更新同一台机器人的 IP 可沿用原档案。换机器人或数据格式时请选择「新建连接」。</p>
   <div class="saved-connections">
     <label>已保存的连接<select id="connection-history"></select></label>
     <button type="button" id="delete-connection" class="btn-danger" disabled>删除所选连接</button>
   </div>
-  <div class="edit-grid">
-    <label>机器人 IP 或主机名<input name="host" required spellcheck="false" autocomplete="off"></label>
-    <label>SSH 端口<input name="port" type="number" min="1" max="65535" required></label>
-    <label>SSH 账号<input name="user" required spellcheck="false" autocomplete="username"></label>
-    <label>SSH 密码<input name="password" type="password" autocomplete="new-password"></label>
-    <label class="wide-field">数据格式<select name="data_format"><option value="legacy">旧版执行记录（220）</option><option value="palletflow">PalletFlow 作业与感知记录（243、67）</option></select><small>根据机器人写入格式选择。PalletFlow 使用 SSH 读取作业，SFTP 读取照片和文件。</small></label>
-    <label class="wide-field" data-local-only>扫描方式<select name="scan_mode"><option value="ssh">SSH 扫描（默认）</option><option value="sftp">SFTP 扫描（直接读取文件）</option></select></label>
-    <label class="wide-field"><span class="directory-tip"><span id="execution-root-label" tabindex="0" aria-describedby="execution-root-tip">执行记录父目录</span><span id="execution-root-tip" class="outcome-tip" role="tooltip">机器人上存放各天测试记录的总目录</span></span><input name="root" required spellcheck="false" autocomplete="off" aria-labelledby="execution-root-label" aria-describedby="execution-root-tip"><small>填包含日期子目录的目录。照片和原始记录从这里读取。</small></label>
+  <div id="connection-presets" class="preset-row" data-local-only>
+    <span class="muted">快速模板：</span>
+    <button type="button" class="preset-chip" data-preset="palletflow">243／67 新版（PalletFlow）</button>
+    <button type="button" class="preset-chip" data-preset="legacy">220 旧版（execution_records）</button>
   </div>
-  <label id="remember-label" class="toggle"><input name="remember" type="checkbox">记住密码（当前 Windows 用户）</label>
+  <div class="edit-grid">
+    <label class="wide-field">机器人 IP 或主机名<input name="host" required spellcheck="false" autocomplete="off" placeholder="例如 192.168.110.243…"></label>
+    <label>SSH 账号<input name="user" required spellcheck="false" autocomplete="username" placeholder="243 常用 test，220 常用 fiveages…"></label>
+    <label>SSH 密码<input name="password" type="password" autocomplete="new-password"></label>
+  </div>
+  <div class="probe-row">
+    <label id="remember-label" class="toggle"><input name="remember" type="checkbox">记住密码（当前 Windows 用户）</label>
+    <button type="button" id="probe-connection" data-local-only>测试并自动识别</button>
+  </div>
+  <div id="connection-summary" class="connection-summary" role="status" aria-live="polite"></div>
+  <div id="probe-candidates" class="probe-candidates" hidden></div>
+  <details id="connection-advanced" class="connection-advanced">
+    <summary>高级设置<span class="muted">端口、数据格式、目录（通常自动识别即可）</span></summary>
+    <div class="edit-grid">
+      <label>SSH 端口<input name="port" type="number" min="1" max="65535" required></label>
+      <label>数据格式<select name="data_format"><option value="palletflow">新版 PalletFlow（243、67 等）</option><option value="legacy">旧版执行记录（220 等）</option></select></label>
+      <small id="data-format-help" class="wide-field muted">新版机器人读取作业库与视觉感知目录；旧版机器人按日期目录读取 task.json。</small>
+      <label id="scan-mode-wrap" class="wide-field" data-local-only>扫描方式<select name="scan_mode"><option value="ssh">SSH 扫描（推荐，速度快）</option><option value="sftp">SFTP 扫描（仅云端或无 SSH 命令权限时用）</option></select></label>
+      <small id="palletflow-scan-note" class="wide-field muted" hidden>PalletFlow 固定使用 SSH 扫描同步作业，照片与原始文件自动走 SFTP，无需手动选择。</small>
+      <label class="wide-field"><span class="directory-tip"><span id="execution-root-label" tabindex="0" aria-describedby="execution-root-tip">执行记录父目录</span><span id="execution-root-tip" class="outcome-tip" role="tooltip">机器人上存放测试数据的根目录，建议点击上方「测试并自动识别」自动填入</span></span><input name="root" spellcheck="false" autocomplete="off" aria-labelledby="execution-root-label" aria-describedby="execution-root-tip"><small id="execution-root-help">不确定路径时点上方「测试并自动识别」即可自动查找。</small></label>
+    </div>
+  </details>
   <div class="notice" id="connection-notice" aria-live="polite" hidden></div>
   <div class="dialog-footer actions">
     <button type="button" id="disconnect" class="btn-danger">断开并清除当前密码</button>

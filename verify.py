@@ -592,6 +592,15 @@ class Verification(unittest.TestCase):
 
     def test_unused_custom_phase_can_be_deleted_but_default_is_protected(self):
         default = self.store.setup(DAY)['phases'][0]
+        self.store.update_phase(DAY, {'phase_id':default['id'],'name':'上午基准测试',
+                                      'started':DAY+'T09:30:00','pick_method':'侧拉式抓',
+                                      'place_method':'双臂直放','conditions':'RG75 联调',
+                                      'tray_rows':'2','tray_cols':'3'})
+        edited_default = self.store.setup(DAY)['phases'][0]
+        self.assertEqual((edited_default['name'], edited_default['started'], edited_default['pick_method'],
+                          edited_default['place_method'], edited_default['conditions'],
+                          edited_default['tray_rows'], edited_default['tray_cols']),
+                         ('上午基准测试', DAY+'T00:00:00', '侧拉式抓', '双臂直放', 'RG75 联调', 2, 3))
         self.store.add_phase(DAY, {'name':'待删除阶段','started':DAY+'T10:00:00',
                                    'pick_method':'双臂直抓','place_method':'侧推式放'})
         phase = self.store.setup(DAY)['phases'][-1]

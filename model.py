@@ -475,11 +475,14 @@ class Store:
             initial_slots = json.dumps(layout)
         with self.connect(write=True) as conn:
             phases = conn.execute('SELECT id FROM phases WHERE day=? ORDER BY started,id', (day,)).fetchall()
-            if not phases or int(phases[0]['id']) == phase_id:
-                raise ValueError('默认阶段不支持编辑')
+            if not phases:
+                raise ValueError('找不到要编辑的阶段，请刷新后重试')
+            is_default = int(phases[0]['id']) == phase_id
             exists = conn.execute('SELECT 1 FROM phases WHERE day=? AND id=?', (day, phase_id)).fetchone()
             if not exists:
                 raise ValueError('找不到要编辑的阶段，请刷新后重试')
+            if is_default:
+                start = day + 'T00:00:00'
             conn.execute('UPDATE phases SET name=?,pick_method=?,place_method=?,conditions=?,started=?,initial_slots=?,tray_rows=?,tray_cols=? '
                          'WHERE day=? AND id=?',
                          (name, pick, place, str(payload.get('conditions', ''))[:2000], start, initial_slots,

@@ -116,6 +116,23 @@ class LocalSource:
         return self.path(parts).open('rb')
 
 
+def ssh_identity_files(host):
+    config_path = Path.home() / '.ssh' / 'config'
+    if not config_path.is_file():
+        return []
+    try:
+        config = paramiko.SSHConfig.from_path(str(config_path))
+        lookup = config.lookup(host)
+        files = []
+        for item in lookup.get('identityfile', ()):
+            path = Path(item).expanduser()
+            if path.is_file():
+                files.append(str(path))
+        return files
+    except (OSError, ValueError):
+        return []
+
+
 @contextmanager
 def ssh_client(password, endpoint=None):
     with paramiko.SSHClient() as client:
@@ -124,10 +141,117 @@ def ssh_client(password, endpoint=None):
             raise ValueError('本机没有 SSH known_hosts，请按公司流程核对并登记机器人主机密钥')
         client.load_system_host_keys(str(known))
         client.set_missing_host_key_policy(paramiko.RejectPolicy())
-        client.connect(endpoint.host if endpoint else ROBOT_HOST, port=endpoint.port if endpoint else 22,
-                       username=endpoint.user if endpoint else ROBOT_USER, password=password or None, look_for_keys=not password,
+        host = endpoint.host if endpoint else ROBOT_HOST
+        key_files = ssh_identity_files(host) if not password else []
+        client.connect(host, port=endpoint.port if endpoint else 22,
+                       username=endpoint.user if endpoint else ROBOT_USER, password=password or None,
+                       key_filename=key_files or None, look_for_keys=not password,
                        allow_agent=not password, timeout=8, auth_timeout=8, banner_timeout=8, channel_timeout=12)
         yield client
+
+
+REMOTE_PROBE = r"""
+import glob, json, os, re, sys
+user = sys.argv[1]
+current = sys.argv[2] if len(sys.argv) > 2 else ''
+day_re = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+pf_phases = ('perc-grasp', 'grasp-selection', 'perc-place', 'place-selection', 'hold-verification', 'place-verification')
+
+def latest_day_in(dirs):
+    days = set()
+    for base in dirs:
+        if not os.path.isdir(base):
+            continue
+        try:
+            for name in os.listdir(base):
+                if day_re.fullmatch(name) and os.path.isdir(os.path.join(base, name)):
+                    days.add(name)
+        except OSError:
+            pass
+    return (max(days) if days else ''), len(days)
+
+def inspect(path):
+    if not path or not os.path.isdir(path):
+        return None
+    norm = os.path.normpath(path)
+    # If user gave /ssd/upper-manager/data, resolve its vision_io/palletflow subdir
+    sub_pf = os.path.join(norm, 'vision_io', 'palletflow')
+    if os.path.isdir(sub_pf):
+        norm = sub_pf
+    phase_dirs = [os.path.join(norm, p) for p in pf_phases if os.path.isdir(os.path.join(norm, p))]
+    db_file = os.path.normpath(os.path.join(norm, '..', '..', 'jobs.executions.sqlite3'))
+    if phase_dirs or os.path.isfile(db_file):
+        latest, count = latest_day_in(phase_dirs)
+        return {'root': norm, 'data_format': 'palletflow', 'scan_mode': 'ssh', 'latest_day': latest, 'day_count': count}
+    latest, count = latest_day_in([norm])
+    if count > 0 or os.path.basename(norm) == 'execution_records':
+        return {'root': norm, 'data_format': 'legacy', 'scan_mode': 'ssh', 'latest_day': latest, 'day_count': count}
+    return None
+
+raw_candidates = []
+if current:
+    raw_candidates.append(current)
+raw_candidates.append('/ssd/upper-manager/data/vision_io/palletflow')
+home = os.path.expanduser(f'~{user}')
+if not os.path.isdir(home):
+    home = f'/home/{user}'
+for pattern in (
+    os.path.join(home, 'box_handing', 'upper-manager*', 'data', 'vision_io', 'palletflow'),
+    os.path.join(home, 'Project', 'FiveAges', '*', 'upper-manager*', 'data', 'vision_io', 'palletflow'),
+    os.path.join(home, 'Project', 'FiveAges', 'upper-manager*', 'data', 'vision_io', 'palletflow'),
+    os.path.join(home, 'Project', 'FiveAges', 'upper-manager*', 'modules', 'grasp_and_place', 'execution_records'),
+    os.path.join(home, 'Project', 'FiveAges', '*', 'upper-manager*', 'modules', 'grasp_and_place', 'execution_records'),
+):
+    raw_candidates.extend(sorted(glob.glob(pattern)))
+
+seen = set()
+found = []
+for cand in raw_candidates:
+    info = inspect(cand)
+    if info and info['root'] not in seen:
+        seen.add(info['root'])
+        found.append(info)
+
+found.sort(key=lambda x: (x['latest_day'], x['root'] == os.path.normpath(current) if current else False, x['data_format'] == 'palletflow'), reverse=True)
+print(json.dumps({'candidates': found}, ensure_ascii=True))
+"""
+
+
+def probe_robot_connection(endpoint, password, current_root=''):
+    try:
+        with ssh_client(password, endpoint) as client:
+            with client.get_transport().open_session(timeout=8) as channel:
+                channel.settimeout(12)
+                channel.set_combine_stderr(True)
+                channel.exec_command(shlex.join(['python3', '-u', '-c', REMOTE_PROBE, endpoint.user, current_root or '']))
+                raw = channel.makefile('rb').read(2_000_000).decode('utf-8', errors='replace').strip()
+    except paramiko.AuthenticationException as error:
+        raise ValueError(
+            'SSH 账号或密码验证失败。请核对账号与密码（243 机器人常用账号为 test，220 常用 fiveages）；若留空密码走密钥，请确认本机私钥已授权。'
+        ) from error
+    except paramiko.SSHException as error:
+        msg = str(error)
+        if 'not found in known_hosts' in msg.lower() or 'unknown' in msg.lower():
+            raise ValueError(
+                f'本机尚未登记 {endpoint.host} 的主机密钥。请先在终端执行一次 ssh -p {endpoint.port} {endpoint.user}@{endpoint.host} 核对指纹并输入 yes。'
+            ) from error
+        raise ValueError(f'SSH 连接失败：{msg}') from error
+    except (TimeoutError, OSError) as error:
+        raise ValueError(f'无法连接 {endpoint.host}:{endpoint.port}，请检查是否已接入机器人所在局域网及 IP 是否正确（{error}）。') from error
+    try:
+        lines = [line for line in raw.splitlines() if line.strip().startswith('{')]
+        parsed = json.loads(lines[-1]) if lines else {'candidates': []}
+    except (ValueError, IndexError) as error:
+        raise ValueError(f'已连上 SSH，但自动检测目录失败，可在「高级设置」中手动填写目录（{raw[:120]}）。') from error
+    candidates = parsed.get('candidates') or []
+    return {
+        'ok': True,
+        'host': endpoint.host,
+        'port': endpoint.port,
+        'user': endpoint.user,
+        'candidates': candidates,
+        'recommended': candidates[0] if candidates else None,
+    }
 
 
 @contextmanager

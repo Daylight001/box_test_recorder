@@ -1160,6 +1160,98 @@ dialog:has(.compact) { width: min(540px, calc(100% - 28px)); }
 .saved-connections { display: flex; align-items: end; flex-wrap: wrap; gap: var(--sp-2); }
 .saved-connections label { flex: 1 1 160px; min-width: 0; }
 .saved-connections select { width: 100%; min-width: 0; }
+.preset-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.preset-chip {
+  min-height: 26px;
+  padding: 2px 9px;
+  font-size: var(--fs-xs);
+  border-radius: var(--radius-pill);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+.preset-chip:hover:not(:disabled) {
+  background: var(--accent-surface);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+.probe-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+.connection-summary {
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.connection-summary.is-ok {
+  border-color: var(--ok-border);
+  background: var(--ok-bg);
+  color: var(--ok-fg);
+}
+.connection-summary.is-warn {
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+}
+.connection-summary code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.probe-candidates {
+  display: grid;
+  gap: 6px;
+}
+.probe-candidate {
+  display: grid;
+  justify-items: start;
+  gap: 2px;
+  text-align: left;
+  padding: 7px 10px;
+  min-height: auto;
+  white-space: normal;
+  background: var(--bg-surface);
+}
+.probe-candidate.selected {
+  border-color: var(--accent);
+  background: var(--accent-surface);
+  color: var(--accent-text);
+}
+.probe-candidate small {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.connection-advanced {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  background: var(--bg-subtle);
+}
+.connection-advanced summary {
+  cursor: pointer;
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.connection-advanced .edit-grid {
+  margin-top: 10px;
+}
 #record-details { padding: 10px 0; border-top: 1px solid var(--border-subtle); }
 #record-details summary { cursor: pointer; font-weight: var(--fw-semibold); font-size: var(--fs-sm); }
 #record-details .edit-grid { margin-top: 10px; }
