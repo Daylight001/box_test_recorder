@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta
 from palletflow_feed import (
     ARCHIVE_PHASES,
     DATA_TYPE_LABELS,
+    DYNAMIC_PHASE,
     ATTEMPT,
     PHASES,
     RECORDING,
@@ -29,9 +30,23 @@ def _ibvs_day(name):
         return None
 
 
+def _discover_phases(source):
+    ordered = list(ARCHIVE_PHASES)
+    seen = set(ordered)
+    try:
+        entries = source.list(())
+    except (FileNotFoundError, OSError, ValueError):
+        return ordered
+    for entry in sorted(entries, key=lambda item: item.name):
+        if stat.S_ISDIR(entry.mode) and entry.name not in seen and DYNAMIC_PHASE.fullmatch(entry.name):
+            ordered.append(entry.name)
+            seen.add(entry.name)
+    return ordered
+
+
 def dates(source):
     found = set()
-    for phase in ARCHIVE_PHASES:
+    for phase in _discover_phases(source):
         try:
             entries = source.list((phase,))
         except FileNotFoundError:
@@ -50,7 +65,7 @@ def dates(source):
 def day_paths(source, day):
     paths = []
     compact_prefix = day.replace('-', '') + '-'
-    for phase in ARCHIVE_PHASES:
+    for phase in _discover_phases(source):
         try:
             if not stat.S_ISDIR(source.attr((phase,)).mode):
                 continue
@@ -93,7 +108,8 @@ def evidence_paths_for_record(source, day, row, documents, aliases):
     paths = associations(documents, aliases)
     same_record = {key for key, doc in documents.items()
                    if key == name or aliases.get(key) == name or name in doc.get('source_aliases', ())}
-    confirmed = {tuple(path) for key in same_record | {name} for path in paths.get(key, ()) if valid_evidence(path)}
+    confirmed = {tuple(path) for key in same_record | {name} for path in paths.get(key, ())
+                 if valid_evidence(path, allow_dynamic=True)}
     owned_elsewhere = {tuple(path) for key, doc in documents.items() if key not in same_record for path in doc['paths']}
     confirmed.difference_update(owned_elsewhere)
     identities = {recording for key in same_record for recording in documents[key].get('recording_ids', ())
@@ -138,7 +154,7 @@ def evidence_paths_for_record(source, day, row, documents, aliases):
             if recording in identities:
                 confirmed.add(path)
             continue
-        if path[-1].split('_', 1)[1] in slots or ARCHIVE_PHASES[path[0]] == 'support':
+        if path[-1].split('_', 1)[1] in slots or ARCHIVE_PHASES.get(path[0]) == 'support':
             nearby.append(path)
     return tuple(sorted(confirmed)), tuple(nearby)
 
@@ -217,11 +233,10 @@ def _image_entries(source, directory, limit=120):
 
 
 def evidence_catalog(source, paths, limit=160):
-    labels = {phase: DATA_TYPE_LABELS.get(phase, phase) for phase in ARCHIVE_PHASES}
     items = []
     seen = set()
     for base in paths:
-        if not valid_evidence(base) or base in seen:
+        if not valid_evidence(base, allow_dynamic=True) or base in seen:
             continue
         seen.add(base)
         try:
@@ -230,7 +245,7 @@ def evidence_catalog(source, paths, limit=160):
         except (OSError, ValueError):
             continue
         for item in _image_entries(source, base, max(1, limit - len(items))):
-            item.update(category=base[0], category_label=labels.get(base[0], base[0]),
+            item.update(category=base[0], category_label=DATA_TYPE_LABELS.get(base[0], base[0]),
                         attempt='/'.join(base))
             items.append(item)
             if len(items) >= limit:

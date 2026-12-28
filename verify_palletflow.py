@@ -314,3 +314,96 @@ class PalletFlowTests(unittest.TestCase):
             self.assertEqual(records[1]['outcome'], '执行异常')
             self.assertEqual(records[1]['issue'], '底盘任务执行失败')
             self.assertIn('transit_to_place', records[1]['description'])
+
+    def test_generic_tail_debug_dir_dynamic_phase_post_place_error_and_empty_skip(self):
+        from palletflow import evidence_catalog, evidence_paths_for_record
+
+        root = PurePosixPath('/home/fiveages/box_handing/upper-manager-merged-20261220/data/vision_io/palletflow')
+        recording_id = '20261205T090000000001'
+        slot = {'row': 1, 'col': 2, 'layer': 3}
+        header = {'recording_id': recording_id, 'job_id': 'job', 'task_id': 'A-B-0008',
+                  'pick_slot': slot, 'place_slot': slot}
+        custom_phase = ('custom-box-check', DAY, '09-00-02-000001_3-2-1')
+
+        def line(tag, value):
+            return f'{DAY}T09:00:00 {tag} {json.dumps(value, ensure_ascii=False)}\n'
+
+        relocated_debug = (
+            '/home/fiveages/box_handing/upper-manager-merged-20261220/data/runtime/palletflow/'
+            'upper-manager-palletflow-xyz123/plugin_perception/debug/' + '/'.join(GRASP)
+        )
+        traversal_debug = '/tmp/upper-manager-palletflow-xyz/../perc-place/' + '/'.join(PLACE[1:])
+        raw = json.dumps(header) + '\n'
+        raw += line('现场感知', {
+            'success': True,
+            'debug_dir': relocated_debug,
+            'archive_dir': 'data/vision_io/palletflow/' + '/'.join(custom_phase),
+            'artifacts_dir': traversal_debug,
+        })
+        station = station_document(raw, recording_id, root)
+        self.assertEqual(station['paths'], sorted([custom_phase, GRASP]))
+
+        # Dynamic subdirectory discovery in dates(), day_paths(), and evidence_catalog()
+        with TemporaryDirectory() as folder:
+            base = Path(folder)
+            for parts in (GRASP, custom_phase):
+                p = base / 'source' / Path(*parts)
+                p.mkdir(parents=True)
+                Image.new('RGB', (12, 12)).save(p / 'preview.jpg')
+            source = LocalSource(base / 'source')
+            self.assertEqual(dates(source), [DAY])
+            self.assertEqual(day_paths(source, DAY), sorted([custom_phase, GRASP]))
+            docs = merge_station({}, {recording_id: station})
+            key = next(iter(docs))
+            confirmed, _ = evidence_paths_for_record(source, DAY, {'source': key, 'task_id': 'A-B-0008', 'job_id': 'job'}, docs, {})
+            self.assertEqual(set(confirmed), {GRASP, custom_phase})
+            items = evidence_catalog(source, confirmed)
+            self.assertEqual({item['category'] for item in items}, {'perc-grasp', 'custom-box-check'})
+
+        # Post-place failure (verify_placement fails after execute_place succeeds) + empty-slot skip
+        with sqlite3.connect(':memory:') as db:
+            db.executescript('CREATE TABLE executions(id, job_id, status, payload);'
+                             'CREATE TABLE traces(seq INTEGER PRIMARY KEY, execution_id, payload);')
+            db.execute('INSERT INTO executions VALUES (?,?,?,?)', (
+                'exec-verify-fail', 'job', 'failed', json.dumps({
+                    'mode': 'queue', 'status': 'failed', 'current_task_id': 'A-B-0020',
+                    'started_at': f'{DAY}T08:10:00+00:00', 'finished_at': f'{DAY}T08:11:00+00:00',
+                })))
+            db.execute('INSERT INTO traces(execution_id,payload) VALUES (?,?)', ('exec-verify-fail', json.dumps({
+                'task_id': 'A-B-0020', 'step_name': 'execute_pick', 'status': 'success',
+                'timestamp': f'{DAY}T08:10:10+00:00', 'result': {'message': '拆垛抓取完成'},
+            })))
+            db.execute('INSERT INTO traces(execution_id,payload) VALUES (?,?)', ('exec-verify-fail', json.dumps({
+                'task_id': 'A-B-0020', 'step_name': 'execute_place', 'status': 'success',
+                'timestamp': f'{DAY}T08:10:40+00:00', 'result': {'message': '码垛放箱完成'},
+            })))
+            db.execute('INSERT INTO traces(execution_id,payload) VALUES (?,?)', ('exec-verify-fail', json.dumps({
+                'task_id': 'A-B-0020', 'step_name': 'verify_placement', 'status': 'failed',
+                'timestamp': f'{DAY}T08:10:55+00:00', 'error': '放箱后未确认箱体入槽和高度',
+            })))
+
+            db.execute('INSERT INTO executions VALUES (?,?,?,?)', (
+                'exec-empty-skip', 'job', 'completed', json.dumps({
+                    'mode': 'queue', 'status': 'completed', 'current_task_id': 'A-B-0021',
+                    'started_at': f'{DAY}T08:12:00+00:00', 'finished_at': f'{DAY}T08:12:20+00:00',
+                })))
+            db.execute('INSERT INTO traces(execution_id,payload) VALUES (?,?)', ('exec-empty-skip', json.dumps({
+                'task_id': 'A-B-0021', 'step_name': 'execute_pick', 'status': 'success',
+                'timestamp': f'{DAY}T08:12:05+00:00',
+                'result': {'message': '目标箱位料箱缺失，跳过抓取', 'details': {'pick_empty_skipped': True}},
+            })))
+
+            rows = snapshot(db, DAY, root)
+            records = sorted((source_record(DAY, k, v) for k, v in rows.items()), key=lambda r: r['task_number'])
+            self.assertEqual(len(records), 2)
+            # verify_placement failure preserves message even though execute_place succeeded
+            self.assertEqual(records[0]['place_status'], '成功')
+            self.assertEqual(records[0]['outcome'], '执行异常')
+            self.assertIn('verify_placement', records[0]['description'])
+            self.assertIn('未确认箱体入槽和高度', records[0]['description'])
+            # empty skip is preserved in pick message without false error
+            self.assertEqual(records[1]['pick_status'], '成功')
+            self.assertEqual(records[1]['place_status'], '未执行')
+            self.assertEqual(records[1]['outcome'], '待确认')
+            self.assertIn('目标箱位料箱缺失，跳过抓取', records[1]['robot_message'])
+

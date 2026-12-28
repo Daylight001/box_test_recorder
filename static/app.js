@@ -1206,7 +1206,7 @@ function openPeriod(phase=null) {
   form.elements.initial_pick.value = hasInitial ? initialSlotsText(layout.pick,phase) : defaultFullPick;
   form.elements.initial_place.value = hasInitial ? initialSlotsText(layout.place,phase) : '空盘';
   form.elements.initial_pick.dataset.suggested = hasInitial ? '__preserve_existing_layout__' : defaultFullPick;
-  $('phase-advanced').open = hasInitial || Number(rowsVal) !== 3 || Number(colsVal) !== 3;
+  $('phase-advanced').open = hasInitial;
   renderInitialSlots();
   notice('',false,'period-notice');
   $('period-dialog').showModal();
@@ -1302,7 +1302,7 @@ const connectionPresets = {
   },
 };
 
-function updateConnectionSummary(form, verified=null) {
+function updateConnectionSummary(form, verified=null, externalDirs=null) {
   const box = $('connection-summary');
   if (!box) return;
   const fmt = form.elements.data_format.value === 'palletflow' ? '新版 PalletFlow' : '旧版执行记录';
@@ -1315,8 +1315,12 @@ function updateConnectionSummary(form, verified=null) {
     box.innerHTML = '尚未设置数据目录：填好 <strong>IP、账号、密码</strong> 后点 <strong>「测试并自动识别」</strong>，工具会自动找到格式和目录。';
     return;
   }
+  const activeTag = verified?.active_service ? '<span class="probe-badge">在役服务</span>' : '';
   const prefix = verified ? `已通过连接测试${verified.latest_day ? `（最近数据 ${html(verified.latest_day)}）` : ''} · ` : '当前配置：';
-  box.innerHTML = `${prefix}<strong>${html(fmt)}</strong>（${html(scan)} · 端口 ${html(port)}）<br><code>${html(root)}</code>`;
+  const extNote = externalDirs?.length
+    ? `<br><small class="muted">另检测到外置目录：${externalDirs.map(d=>`${html(d.label)} <code>${html(d.path)}</code>`).join('；')}</small>`
+    : '';
+  box.innerHTML = `${prefix}<strong>${html(fmt)}</strong>（${html(scan)} · 端口 ${html(port)}）${activeTag}<br><code>${html(root)}</code>${extNote}`;
 }
 
 function clearProbeCandidates() {
@@ -1407,7 +1411,7 @@ $('connection-presets').onclick = event => {
   form.elements.host.focus();
 };
 
-function renderProbeCandidates(candidates) {
+function renderProbeCandidates(candidates, externalDirs=null) {
   const box = $('probe-candidates');
   if (!candidates || candidates.length <= 1) {
     clearProbeCandidates();
@@ -1416,25 +1420,27 @@ function renderProbeCandidates(candidates) {
   const currentRoot = $('config-form').elements.root.value.trim();
   box.innerHTML = `<small class="muted">检测到 ${candidates.length} 个可用目录，点选要使用的目录：</small>`
     + candidates.map((item, idx)=>`<button type="button" class="probe-candidate${item.root===currentRoot?' selected':''}" data-probe-index="${idx}">
-      <strong>${item.data_format==='palletflow'?'新版 PalletFlow':'旧版执行记录'}${item.latest_day?` · 最近数据 ${html(item.latest_day)}`:' · 暂无日期数据'}</strong>
+      <strong>${item.data_format==='palletflow'?'新版 PalletFlow':'旧版执行记录'}${item.active_service?'<span class="probe-badge">在役服务</span>':''}${item.latest_day?` · 最近数据 ${html(item.latest_day)}`:' · 暂无日期数据'}</strong>
       <small>${html(item.root)}</small>
     </button>`).join('');
   box.hidden = false;
   box._items = candidates;
+  box._external = externalDirs;
 }
 
 $('probe-candidates').onclick = event => {
   const btn = event.target.closest('[data-probe-index]');
   if (!btn) return;
-  const item = $('probe-candidates')._items?.[Number(btn.dataset.probeIndex)];
+  const box = $('probe-candidates');
+  const item = box._items?.[Number(btn.dataset.probeIndex)];
   if (!item) return;
   const form = $('config-form');
   form.elements.data_format.value = item.data_format;
   form.elements.scan_mode.value = item.scan_mode || 'ssh';
   form.elements.root.value = item.root;
   updateScanModes(form);
-  updateConnectionSummary(form, item);
-  renderProbeCandidates($('probe-candidates')._items);
+  updateConnectionSummary(form, item, box._external);
+  renderProbeCandidates(box._items, box._external);
 };
 
 $('probe-connection').onclick = guard(async()=>{
@@ -1442,6 +1448,7 @@ $('probe-connection').onclick = guard(async()=>{
   const host = form.elements.host.value.trim();
   const user = form.elements.user.value.trim();
   const port = Number(form.elements.port.value || 22);
+  const typedRoot = form.elements.root.value.trim();
   if (!host || !user) {
     if (!host) form.elements.host.focus(); else form.elements.user.focus();
     throw new Error('请先填写机器人 IP 和 SSH 账号');
@@ -1452,27 +1459,48 @@ $('probe-connection').onclick = guard(async()=>{
   submit.disabled = true;
   btn.textContent = '正在检测…';
   clearProbeCandidates();
-  notice('正在连接机器人并自动识别数据格式与目录…', false, 'connection-notice');
+  notice('正在连接机器人并自动识别运行服务与数据目录…', false, 'connection-notice');
   try {
     const result = await api('/api/connection-probe', {
       host, user, port,
       password: form.elements.password.value,
-      root: form.elements.root.value.trim(),
+      root: typedRoot,
       target_profile: $('connection-history').value,
     });
-    if (result.recommended) {
+    const extDirs = result.external_dirs || [];
+    if (typedRoot && result.current_valid && result.current_candidate) {
+      // Case 2: user explicitly provided a valid directory on the robot -> keep it.
+      const kept = result.current_candidate;
+      form.elements.data_format.value = kept.data_format;
+      form.elements.scan_mode.value = kept.scan_mode || 'ssh';
+      form.elements.root.value = kept.root;
+      updateScanModes(form);
+      updateConnectionSummary(form, kept, extDirs);
+      renderProbeCandidates(result.candidates, extDirs);
+      const otherNote = result.candidates.length > 1 ? '（下方也列出了其他可用目录，按需点选切换）' : '';
+      notice(`连接成功！当前填写的目录有效，已保留为「${kept.data_format==='palletflow'?'新版 PalletFlow':'旧版执行记录'}」${otherNote}。`, false, 'connection-notice');
+    } else if (result.recommended) {
+      // Case 1 (empty) or Case 3 (invalid manual path) -> adopt recommended directory.
       const rec = result.recommended;
       form.elements.data_format.value = rec.data_format;
       form.elements.scan_mode.value = rec.scan_mode || 'ssh';
       form.elements.root.value = rec.root;
       updateScanModes(form);
-      updateConnectionSummary(form, rec);
-      renderProbeCandidates(result.candidates);
-      notice(`连接成功！已自动识别为「${rec.data_format==='palletflow'?'新版 PalletFlow':'旧版执行记录'}」，点「保存并同步」即可开始使用。`, false, 'connection-notice');
+      updateConnectionSummary(form, rec, extDirs);
+      renderProbeCandidates(result.candidates, extDirs);
+      const fmtLabel = rec.data_format === 'palletflow' ? '新版 PalletFlow' : '旧版执行记录';
+      const roleLabel = rec.active_service ? '在役服务目录' : '推荐目录';
+      if (typedRoot && !result.current_valid) {
+        notice(`原目录 ${typedRoot} 在该机器人上不存在，已自动切换为${roleLabel}「${fmtLabel}」：${rec.root}。点「保存并同步」即可使用。`, false, 'connection-notice');
+      } else {
+        notice(`连接成功！已自动识别为${roleLabel}「${fmtLabel}」，点「保存并同步」即可开始使用。`, false, 'connection-notice');
+      }
     } else {
       $('connection-advanced').open = true;
-      updateConnectionSummary(form);
-      notice('SSH 连接成功，但未在常见位置找到测试数据目录。请在下方「高级设置」中手动填写执行记录父目录。', true, 'connection-notice');
+      updateConnectionSummary(form, null, extDirs);
+      notice(typedRoot
+        ? `SSH 连接成功，但目录 ${typedRoot} 不存在，且未在机器人上自动找到数据目录。请在下方「高级设置」中核对并手动填写。`
+        : 'SSH 连接成功，但未在机器人上自动找到测试数据目录。请在下方「高级设置」中手动填写执行记录父目录。', true, 'connection-notice');
     }
   } finally {
     btn.disabled = false;
@@ -1743,8 +1771,8 @@ function updatePhaseAdvancedUi() {
   const summary = $('phase-advanced-summary');
   if (summary) {
     summary.textContent = enabled
-      ? `${rows}×${cols} 托盘 · 自定义摆盘（拆垛 ${pickVal || '未填'} / 码垛 ${placeVal || '空盘'}）`
-      : `${rows}×${cols} 托盘 · 常规自动推断（常规测试无需修改）`;
+      ? `${rows}×${cols} 托盘 · 已启用自定义摆盘推断（拆垛 ${pickVal || '未填'} / 码垛 ${placeVal || '空盘'}）`
+      : `${rows}×${cols} 托盘 · 不影响同步与统计，可不改`;
   }
   const warn = $('initial-slots-warn');
   if (warn) {

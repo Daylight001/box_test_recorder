@@ -40,6 +40,7 @@ DATA_TYPE_LABELS = {
 ATTEMPT = re.compile(r'\d{2}-\d{2}-\d{2}-\d{6}_[1-9]\d*-[1-9]\d*-[1-9]\d*')
 WRIST_CAPTURE_ATTEMPT = re.compile(r'\d{6}_\d{3}_[1-9]\d*-[1-9]\d*-[1-9]\d*')
 WRIST_IBVS_ATTEMPT = re.compile(r'(\d{8})-\d{6}-\d{6}')
+DYNAMIC_PHASE = re.compile(r'[a-z0-9][a-z0-9_-]{1,60}')
 RECORDING = re.compile(r'\d{8}T\d{12}')
 STATION_ACTIONS = {'拆垛抓取': 'pick', '码垛放箱': 'place'}
 STATION_EVIDENCE_TAGS = frozenset({'现场感知', '持箱复核', '放箱复核', '腕摄对齐', '腕摄对齐决策'})
@@ -52,10 +53,13 @@ def instant(value):
     return dt.astimezone(CHINA) if dt.tzinfo else dt.replace(tzinfo=CHINA)
 
 
-def valid_evidence(parts):
-    if not parts or parts[0] not in ARCHIVE_PHASES:
+def valid_evidence(parts, allow_dynamic=False):
+    if not parts:
         return False
     phase = parts[0]
+    if phase not in ARCHIVE_PHASES:
+        if not allow_dynamic or not DYNAMIC_PHASE.fullmatch(phase):
+            return False
     if phase in TWO_LEVEL_PHASES:
         if len(parts) != 2:
             return False
@@ -79,6 +83,39 @@ def valid_evidence(parts):
         return False
 
 
+def _extract_evidence(raw, root, allow_tail=False):
+    if not isinstance(raw, str) or not raw or len(raw) >= 2000:
+        return None
+    path = PurePosixPath(raw)
+    all_parts = path.parts
+    if '..' in all_parts:
+        return None
+    try:
+        rel = path.relative_to(root).parts
+    except ValueError:
+        rel = None
+    if rel:
+        if rel[0] in TWO_LEVEL_PHASES:
+            return rel[:2] if valid_evidence(rel[:2]) else None
+        return rel[:3] if valid_evidence(rel[:3], allow_dynamic=True) else None
+    if not allow_tail:
+        return None
+    # Tail-based matching tolerates relocated runtime roots (e.g. /tmp vs data/runtime/palletflow)
+    # and relative archive roots without relaxing path-traversal or format checks.
+    if len(all_parts) >= 3 and valid_evidence(all_parts[-3:]):
+        return all_parts[-3:]
+    if len(all_parts) >= 2 and valid_evidence(all_parts[-2:]):
+        return all_parts[-2:]
+    for i in range(len(all_parts) - 3):
+        if all_parts[i:i + 2] == ('vision_io', 'palletflow'):
+            sub = all_parts[i + 2:]
+            if sub and sub[0] in TWO_LEVEL_PHASES and valid_evidence(sub[:2]):
+                return sub[:2]
+            if valid_evidence(sub[:3], allow_dynamic=True):
+                return sub[:3]
+    return None
+
+
 def evidence_paths(value, root):
     if isinstance(value, dict):
         for item in value.values():
@@ -86,38 +123,19 @@ def evidence_paths(value, root):
     elif isinstance(value, list):
         for item in value:
             yield from evidence_paths(item, root)
-    elif isinstance(value, str) and len(value) < 2000:
-        path = PurePosixPath(value)
-        try:
-            parts = path.relative_to(root).parts
-        except ValueError:
-            return
-        if '..' in parts:
-            return
-        if parts and parts[0] in TWO_LEVEL_PHASES:
-            if valid_evidence(parts[:2]):
-                yield parts[:2]
-        elif valid_evidence(parts[:3]):
-            yield parts[:3]
+    elif isinstance(value, str):
+        extracted = _extract_evidence(value, root, allow_tail=False)
+        if extracted:
+            yield extracted
 
 
 def station_evidence(result, root):
-    for key in ('archive_dir', 'artifacts_dir'):
-        archive = result.get(key)
-        if isinstance(archive, str):
-            if archive.startswith('data/vision_io/palletflow/'):
-                archive = str(root / PurePosixPath(archive).relative_to('data/vision_io/palletflow'))
-            yield from evidence_paths(archive, root)
-    # The perception plugin writes to a temporary debug tree. Its archived copy
-    # retains the exact phase/date/attempt name under the PalletFlow root.
-    debug_dir = result.get('debug_dir')
-    if isinstance(debug_dir, str):
-        path = PurePosixPath(debug_dir)
-        parts = path.parts
-        if (len(parts) == 8 and parts[:2] == ('/', 'tmp')
-                and parts[2].startswith('upper-manager-palletflow-')
-                and parts[3:5] == ('plugin_perception', 'debug') and valid_evidence(parts[5:])):
-            yield parts[5:]
+    seen = set()
+    for key in ('archive_dir', 'artifacts_dir', 'debug_dir'):
+        extracted = _extract_evidence(result.get(key), root, allow_tail=True)
+        if extracted and extracted not in seen:
+            seen.add(extracted)
+            yield extracted
 
 
 def slot_fields(slot):
@@ -307,14 +325,24 @@ def snapshot(db, day, root):
             if execution_failed_here and execution.get('error'):
                 errors.append(str(execution['error'])[:500])
             pick, place = (operation(actions.get(name), status) for name in ('execute_pick', 'execute_place'))
-            if place['status'] != '成功' and errors:
+            pick_trace = actions.get('execute_pick') or {}
+            pick_res = pick_trace.get('result') if isinstance(pick_trace.get('result'), dict) else {}
+            pick_details = pick_res.get('details') if isinstance(pick_res.get('details'), dict) else {}
+            empty_skipped = bool(pick_details.get('pick_empty_skipped') is True
+                                 or '料箱缺失，跳过抓取' in str(pick_res.get('message') or ''))
+            if empty_skipped:
+                result = pick.setdefault('result', {})
+                if '料箱缺失，跳过抓取' not in str(result.get('message') or ''):
+                    result['message'] = '；'.join(filter(None, ['目标箱位料箱缺失，跳过抓取', result.get('message')]))[:2000]
+            if errors:
                 result = place.setdefault('result', {})
                 result['message'] = '；'.join(dict.fromkeys([result.get('message') or '', *errors]))[:2000].strip('；')
             digest = hashlib.sha256(json.dumps([execution_id, task_id]).encode()).hexdigest()[:32]
             name = f'{started:%H-%M-%S-%f}_pf_{digest}'
             rows[name] = {'started_at': started.isoformat(), 'task': task, 'pick': pick, 'place': place,
                           'paths': sorted(paths), 'palletflow': True, 'recording_ids': sorted(recording_ids),
-                          **({'step_failed': True} if errors else {})}
+                          **({'step_failed': True} if errors else {}),
+                          **({'pick_empty_skipped': True} if empty_skipped else {})}
     return rows
 
 

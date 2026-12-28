@@ -151,11 +151,21 @@ def ssh_client(password, endpoint=None):
 
 
 REMOTE_PROBE = r"""
-import glob, json, os, re, sys
+import glob, json, os, re, subprocess, sys, time
 user = sys.argv[1]
 current = sys.argv[2] if len(sys.argv) > 2 else ''
 day_re = re.compile(r'^\d{4}-\d{2}-\d{2}$')
-pf_phases = ('perc-grasp', 'grasp-selection', 'perc-place', 'place-selection', 'hold-verification', 'place-verification')
+pf_phases = ('perc-grasp', 'grasp-selection', 'perc-place', 'place-selection',
+             'hold-verification', 'place-verification', 'wrist_capture', 'wrist_ibvs')
+SAFE_ENV_KEYS = frozenset({
+    'APP_PROJECT_DIR', 'APP_STATION_PERCEPTION_DEBUG_DIR',
+    'APP_STATION_WRIST_CAPTURE_DIR', 'APP_GRASP_LOGS_DIR',
+})
+SKIP_DIRS = frozenset({
+    '.git', '.venv', 'venv', 'node_modules', '__pycache__', 'runtime', 'weights',
+    'models', 'build', 'dist', 'tmp', 'snap', 'miniconda3', 'anaconda3', 'mambaforge',
+    'miniforge3', 'Downloads', 'Videos', 'Music', 'Pictures', 'ros2_ws', 'site-packages',
+})
 
 def latest_day_in(dirs):
     days = set()
@@ -170,40 +180,204 @@ def latest_day_in(dirs):
             pass
     return (max(days) if days else ''), len(days)
 
+def resolve_rel(base, val):
+    if not val:
+        return ''
+    return os.path.normpath(val if os.path.isabs(val) else os.path.join(base, val))
+
+def read_env_paths(env_file):
+    found = {}
+    if not env_file or not os.path.isfile(env_file):
+        return found
+    try:
+        with open(env_file, 'r', encoding='utf-8', errors='ignore') as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith('#') or '=' not in line:
+                    continue
+                k, v = line.split('=', 1)
+                k = k.strip()
+                if k in SAFE_ENV_KEYS:
+                    found[k] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return found
+
+active_roots = set()
+active_candidates = []
+external_dirs = []
+seen_external = set()
+
+def note_external(kind, label, path):
+    if not path or not os.path.isdir(path):
+        return
+    norm = os.path.normpath(path)
+    if norm in seen_external:
+        return
+    seen_external.add(norm)
+    latest, count = latest_day_in([norm])
+    external_dirs.append({'kind': kind, 'label': label, 'path': norm, 'latest_day': latest, 'day_count': count})
+
+def register_project(proj_dir, env_map=None, is_active=False):
+    if not proj_dir or not os.path.isdir(proj_dir):
+        return
+    env_map = env_map or {}
+    proj = os.path.normpath(proj_dir)
+    if env_map.get('APP_PROJECT_DIR') and os.path.isdir(env_map['APP_PROJECT_DIR']):
+        proj = os.path.normpath(env_map['APP_PROJECT_DIR'])
+    pf_dir = resolve_rel(proj, env_map.get('APP_STATION_PERCEPTION_DEBUG_DIR') or os.path.join('data', 'vision_io', 'palletflow'))
+    legacy_dir = os.path.normpath(os.path.join(proj, 'modules', 'grasp_and_place', 'execution_records'))
+    for target in (pf_dir, legacy_dir):
+        if os.path.isdir(target):
+            active_candidates.append(target)
+            if is_active:
+                active_roots.add(target)
+    wrist = resolve_rel(proj, env_map.get('APP_STATION_WRIST_CAPTURE_DIR') or '')
+    if wrist and os.path.isdir(wrist) and not wrist.startswith(pf_dir + os.sep) and wrist != pf_dir:
+        note_external('wrist_capture', '手腕快拍外置目录', wrist)
+
+# Level 1: Active service discovery (systemd + live upper-manager processes)
+try:
+    out = subprocess.check_output(
+        ['systemctl', 'show', 'upper-manager', '-p', 'ActiveState', '-p', 'WorkingDirectory',
+         '-p', 'EnvironmentFiles', '-p', 'ExecStart', '--no-pager'],
+        stderr=subprocess.DEVNULL, timeout=2.0, text=True, encoding='utf-8', errors='ignore'
+    )
+    props = {}
+    for line in out.splitlines():
+        if '=' in line:
+            k, v = line.split('=', 1)
+            props[k.strip()] = v.strip()
+    is_running = props.get('ActiveState') == 'active'
+    wd = props.get('WorkingDirectory', '')
+    env_map = {}
+    for token in props.get('EnvironmentFiles', '').split():
+        p = token.lstrip('-').split('(', 1)[0]
+        if p.startswith('/'):
+            env_map.update(read_env_paths(p))
+    if wd:
+        env_map.update(read_env_paths(os.path.join(wd, '.env')))
+        register_project(wd, env_map, is_active=is_running or True)
+except Exception:
+    pass
+
+for conf in ['/etc/systemd/system/upper-manager.service', *sorted(glob.glob('/etc/systemd/system/upper-manager.service.d/*.conf'))]:
+    if not os.path.isfile(conf):
+        continue
+    try:
+        wd = ''
+        env_files = []
+        with open(conf, 'r', encoding='utf-8', errors='ignore') as fh:
+            for line in fh:
+                s = line.strip()
+                if s.startswith('WorkingDirectory='):
+                    wd = s.split('=', 1)[1].strip()
+                elif s.startswith('EnvironmentFile='):
+                    env_files.append(s.split('=', 1)[1].strip().lstrip('-'))
+        env_map = {}
+        for ef in env_files:
+            env_map.update(read_env_paths(ef))
+        if wd:
+            env_map.update(read_env_paths(os.path.join(wd, '.env')))
+            register_project(wd, env_map, is_active=True)
+    except OSError:
+        pass
+
+try:
+    for pid in os.listdir('/proc'):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f'/proc/{pid}/cmdline', 'rb') as fh:
+                cmd = fh.read(2048).replace(b'\x00', b' ').decode('utf-8', errors='ignore')
+            if 'upper-manager' not in cmd and 'app.main' not in cmd:
+                continue
+            cwd = os.readlink(f'/proc/{pid}/cwd')
+            env_map = read_env_paths(os.path.join(cwd, '.env'))
+            register_project(cwd, env_map, is_active=True)
+        except OSError:
+            continue
+except OSError:
+    pass
+
 def inspect(path):
     if not path or not os.path.isdir(path):
         return None
     norm = os.path.normpath(path)
-    # If user gave /ssd/upper-manager/data, resolve its vision_io/palletflow subdir
     sub_pf = os.path.join(norm, 'vision_io', 'palletflow')
     if os.path.isdir(sub_pf):
         norm = sub_pf
+    elif os.path.isdir(os.path.join(norm, 'data', 'vision_io', 'palletflow')):
+        norm = os.path.join(norm, 'data', 'vision_io', 'palletflow')
     phase_dirs = [os.path.join(norm, p) for p in pf_phases if os.path.isdir(os.path.join(norm, p))]
+    try:
+        for entry in os.listdir(norm):
+            full = os.path.join(norm, entry)
+            if entry not in pf_phases and not entry.startswith('.') and os.path.isdir(full):
+                if latest_day_in([full])[1] > 0:
+                    phase_dirs.append(full)
+    except OSError:
+        pass
     db_file = os.path.normpath(os.path.join(norm, '..', '..', 'jobs.executions.sqlite3'))
-    if phase_dirs or os.path.isfile(db_file):
+    station_dir = os.path.normpath(os.path.join(norm, '..', '..', 'logs', 'station'))
+    if phase_dirs or os.path.isfile(db_file) or os.path.isdir(station_dir):
         latest, count = latest_day_in(phase_dirs)
-        return {'root': norm, 'data_format': 'palletflow', 'scan_mode': 'ssh', 'latest_day': latest, 'day_count': count}
+        return {
+            'root': norm, 'data_format': 'palletflow', 'scan_mode': 'ssh',
+            'latest_day': latest, 'day_count': count, 'active_service': norm in active_roots,
+        }
     latest, count = latest_day_in([norm])
     if count > 0 or os.path.basename(norm) == 'execution_records':
-        return {'root': norm, 'data_format': 'legacy', 'scan_mode': 'ssh', 'latest_day': latest, 'day_count': count}
+        return {
+            'root': norm, 'data_format': 'legacy', 'scan_mode': 'ssh',
+            'latest_day': latest, 'day_count': count, 'active_service': norm in active_roots,
+        }
     return None
 
+# Level 2: Known seeds + bounded shallow fingerprint scan
 raw_candidates = []
 if current:
     raw_candidates.append(current)
+raw_candidates.extend(active_candidates)
 raw_candidates.append('/ssd/upper-manager/data/vision_io/palletflow')
+
 home = os.path.expanduser(f'~{user}')
 if not os.path.isdir(home):
     home = f'/home/{user}'
-for pattern in (
-    os.path.join(home, 'box_handing', 'upper-manager*', 'data', 'vision_io', 'palletflow'),
-    os.path.join(home, 'Project', 'FiveAges', '*', 'upper-manager*', 'data', 'vision_io', 'palletflow'),
-    os.path.join(home, 'Project', 'FiveAges', 'upper-manager*', 'data', 'vision_io', 'palletflow'),
-    os.path.join(home, 'Project', 'FiveAges', 'upper-manager*', 'modules', 'grasp_and_place', 'execution_records'),
-    os.path.join(home, 'Project', 'FiveAges', '*', 'upper-manager*', 'modules', 'grasp_and_place', 'execution_records'),
-):
-    raw_candidates.extend(sorted(glob.glob(pattern)))
 
+deadline = time.monotonic() + 2.0
+visited = 0
+for scan_root, max_depth in (('/ssd', 4), (home, 5), ('/opt', 3)):
+    if not os.path.isdir(scan_root):
+        continue
+    base_depth = scan_root.rstrip('/').count('/')
+    for dirpath, dirnames, filenames in os.walk(scan_root, topdown=True, followlinks=False):
+        visited += 1
+        if visited > 2500 or time.monotonic() > deadline:
+            break
+        depth = dirpath.rstrip('/').count('/') - base_depth
+        name = os.path.basename(dirpath)
+        if 'jobs.executions.sqlite3' in filenames:
+            pf = os.path.join(dirpath, 'vision_io', 'palletflow')
+            raw_candidates.append(pf if os.path.isdir(pf) else dirpath)
+        if name == 'palletflow' and os.path.basename(os.path.dirname(dirpath)) == 'vision_io':
+            raw_candidates.append(dirpath)
+            dirnames[:] = []
+            continue
+        if name == 'execution_records':
+            raw_candidates.append(dirpath)
+            dirnames[:] = []
+            continue
+        if depth >= max_depth:
+            dirnames[:] = []
+            continue
+        dirnames[:] = [d for d in dirnames if not d.startswith('.') and d not in SKIP_DIRS]
+
+default_ext_wrist = '/ssd/workspace/PalletFlow_Center/plugin_line_x_ibvs/debug/wrist_capture'
+if os.path.isdir(default_ext_wrist) and latest_day_in([default_ext_wrist])[1] > 0:
+    note_external('wrist_capture', '手腕快拍外置目录', default_ext_wrist)
+
+current_info = inspect(current) if current else None
 seen = set()
 found = []
 for cand in raw_candidates:
@@ -212,8 +386,16 @@ for cand in raw_candidates:
         seen.add(info['root'])
         found.append(info)
 
-found.sort(key=lambda x: (x['latest_day'], x['root'] == os.path.normpath(current) if current else False, x['data_format'] == 'palletflow'), reverse=True)
-print(json.dumps({'candidates': found}, ensure_ascii=True))
+found.sort(
+    key=lambda x: (x['active_service'], x['latest_day'], x['day_count'], x['data_format'] == 'palletflow'),
+    reverse=True,
+)
+print(json.dumps({
+    'candidates': found,
+    'current_valid': bool(current_info),
+    'current_candidate': current_info,
+    'external_dirs': external_dirs,
+}, ensure_ascii=True))
 """
 
 
@@ -249,8 +431,12 @@ def probe_robot_connection(endpoint, password, current_root=''):
         'host': endpoint.host,
         'port': endpoint.port,
         'user': endpoint.user,
+        'current_root': current_root or '',
+        'current_valid': bool(parsed.get('current_valid')),
+        'current_candidate': parsed.get('current_candidate'),
         'candidates': candidates,
         'recommended': candidates[0] if candidates else None,
+        'external_dirs': parsed.get('external_dirs') or [],
     }
 
 

@@ -386,8 +386,9 @@
   <label>名称<input name="name" required maxlength="80" autocomplete="off" placeholder="例如 16:30 起改用侧推式放…"></label><label>生效时间<input type="datetime-local" name="started" step="1" required></label>
   <div id="phase-fields" class="phase-fields"><label>默认拆垛方式<input name="pick_method" list="pick-methods" autocomplete="off"><datalist id="pick-methods"></datalist></label><label>默认码垛方式<input name="place_method" list="place-methods" autocomplete="off"><datalist id="place-methods"></datalist></label><label>参数／代码版本／测试条件<textarea name="conditions" rows="3" placeholder="例如：视觉定位 v2.3、更换纸箱批次、调低放箱速度…"></textarea></label></div>
   <details id="phase-advanced" class="connection-advanced phase-advanced">
-    <summary><span>托盘布局与抓放推断（可选）</span><span id="phase-advanced-summary" class="muted">3×3 托盘 · 常规自动推断（常规测试无需修改）</span></summary>
+    <summary><span>抓放方式兜底推断（可选 · 仅日志缺失时辅助推荐）</span><span id="phase-advanced-summary" class="muted">3×3 托盘 · 不影响同步与统计，可不改</span></summary>
     <div class="phase-advanced-body">
+      <small class="muted">仅当机器人日志未提供拆／码垛方式时，用于编辑记录时的自动推荐；不影响日志同步、统计、下载与导出，现场也可随时手选。</small>
       <fieldset>
         <legend>托盘每层格位</legend>
         <div class="edit-grid">
