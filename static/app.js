@@ -407,7 +407,13 @@ function fillEditor(payload={}) {
   $('legacy-usage').value = 'legacy';
   $('legacy-usage').disabled = !opt.record_usage;
   selectOptions(fields('phase_id'),state.phases.map(x=>[x.id,x.name]),null,row?.phase_id||phase.id);
-  selectOptions(fields('color'),[...opt.colors,['__custom__','添加新颜色…']],null,row?.color||'未知');
+  currentColorHint = payload.color_hint || null;
+  const savedColor = row?.color && row.color !== '未知' ? row.color : '';
+  const recommendedColor = currentColorHint?.color && opt.colors.includes(currentColorHint.color) ? currentColorHint.color : '';
+  const initialColor = savedColor || recommendedColor || row?.color || '未知';
+  const colorSelect = fields('color');
+  colorSelect.dataset.savedColor = savedColor;
+  selectOptions(colorSelect,[...opt.colors,['__custom__','添加新颜色…']],null,initialColor);
   fields('color_custom').value='';
   updateCustomColor();
   lowerRequest++;
@@ -543,10 +549,36 @@ async function refreshMethodHints() {
   renderMethodHints();
 }
 
+let currentColorHint = null;
+function updateColorNote() {
+  const note = $('color-note');
+  if (!note) return;
+  const select = fields('color');
+  const val = select.value;
+  const hint = currentColorHint;
+  if (hint?.color) {
+    if (val === hint.color) {
+      const saved = select.dataset.savedColor || '';
+      note.textContent = saved
+        ? (hint.message || `与机器人视觉推荐一致（${hint.color}）`)
+        : `${hint.message || `自动推荐（${hint.color}）`}（可手动修改）`;
+    } else if (val === '__custom__') {
+      note.textContent = `自定义颜色（机器人视觉推荐：${hint.color}）`;
+    } else {
+      note.textContent = `已手动选择（机器人视觉推荐：${hint.color}）`;
+    }
+  } else if (hint?.message) {
+    note.textContent = hint.message;
+  } else {
+    note.textContent = '';
+  }
+}
+
 function updateCustomColor() {
   const enabled = fields('color').value === '__custom__';
   $('custom-color').hidden = !enabled;
   fields('color_custom').required = enabled;
+  updateColorNote();
 }
 
 const outcomeTips = {
@@ -586,7 +618,15 @@ function renderPhotos(payload) {
       <figcaption>${html(photo.label)}</figcaption>${controls}</figure>`;
   }).join('');
   const hint = payload.color_hint;
-  $('color-hint').textContent = hint?.color ? `疑似${hint.color} · ${hint.message}` : hint?.message || '';
+  if (hint && (hint.color || hint.message)) {
+    currentColorHint = hint;
+    const colorSelect = fields('color');
+    if (hint.color && !colorSelect.dataset.savedColor && colorSelect.value === '未知' && state.options.colors.includes(hint.color)) {
+      colorSelect.value = hint.color;
+    }
+    updateColorNote();
+  }
+  $('color-hint').textContent = hint?.source === 'palletflow' ? '' : (hint?.color ? `疑似${hint.color} · ${hint.message}` : hint?.message || '');
 }
 
 async function openRecord(id) {

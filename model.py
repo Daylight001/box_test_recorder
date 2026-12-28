@@ -13,7 +13,7 @@ from pathlib import Path
 ROBOT_HOST = '192.168.111.220'
 ROBOT_USER = 'fiveages'
 ROBOT_ROOT = '/home/fiveages/Project/FiveAges/upper-manager/modules/grasp_and_place/execution_records'
-COLORS = ('黄色', '蓝色', '灰色', '未知')
+COLORS = ('黄色', '蓝色', '灰色', '粉色', '黑色', '白色', '未知')
 PICK_METHODS = ('双臂直抓', '侧拉式抓')
 PLACE_METHODS = ('双臂直放', '侧推式放')
 OUTCOMES = ('待确认', '放置成功', '放置失败', '执行异常')
@@ -135,12 +135,16 @@ def source_record(day, directory, doc, unreadable=False):
                           if status in ('失败', '中断')]
         label = '、'.join(failed_actions) if failed_actions else '机器人作业'
         description = f'{label}执行失败或中断；机器人未提供详细报错。'
+    color_hint = doc.get('color_hint') if isinstance(doc.get('color_hint'), dict) else {}
+    suggested_color = color_name(color_hint.get('color', ''))
+    color_hint_text = str(color_hint.get('message') or '')[:200]
     return {'source': directory, 'source_time': start, 'task_id': str(task.get('task_id') or ''),
             'task_number': number_from_id(str(task.get('task_id') or '')), 'pick_slot': a, 'place_slot': b,
             'robot_pallet': str(place_slot.get('pallet') or ''), 'robot_station': str(place_slot.get('station') or ''),
             'job_id': str(task.get('job_id') or ''), 'pick_status': pick_status,
             'robot_pick_method': pick['method'] if pick.get('method') in PICK_METHODS else '',
             'robot_place_method': place['method'] if place.get('method') in PLACE_METHODS else '',
+            'suggested_color': suggested_color, 'color_hint': color_hint_text,
             'place_status': place_status, 'robot_pick_code': pick_code,
             'robot_place_code': place_code,
             'robot_message': robot_message,
@@ -373,6 +377,8 @@ class Store:
                 ('updated_at', "TEXT NOT NULL DEFAULT ''"),
                 ('robot_pick_method', "TEXT NOT NULL DEFAULT ''"),
                 ('robot_place_method', "TEXT NOT NULL DEFAULT ''"),
+                ('suggested_color', "TEXT NOT NULL DEFAULT ''"),
+                ('color_hint', "TEXT NOT NULL DEFAULT ''"),
             ):
                 if column not in columns:
                     conn.execute(f'ALTER TABLE records ADD COLUMN {column} {definition}')
@@ -542,6 +548,9 @@ class Store:
                     continue
                 if existing:
                     partial = {k: v for k, v in fields.items() if k not in {'source', 'task_number', 'pick_slot', 'place_slot'}}
+                    if not partial.get('suggested_color') and not partial.get('color_hint'):
+                        partial.pop('suggested_color', None)
+                        partial.pop('color_hint', None)
                     for slot in ('pick_slot', 'place_slot'):
                         if fields[slot] and (not existing['edited'] or not existing[slot]):
                             partial[slot] = fields[slot]

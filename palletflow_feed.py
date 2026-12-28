@@ -1,6 +1,7 @@
 """Read-only PalletFlow execution feed, executed on the robot via SSH."""
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import stat
@@ -9,6 +10,11 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path, PurePosixPath
+
+try:
+    from PIL import Image, ImageDraw
+except Exception:  # pragma: no cover - optional on minimal robots
+    Image = ImageDraw = None
 
 CHINA = timezone(timedelta(hours=8))
 PHASES = {'perc-grasp': 'pick', 'perc-place': 'place'}
@@ -397,11 +403,152 @@ def merge_station(rows, logs):
     return rows
 
 
+def _order_quad(points):
+    cx = sum(p[0] for p in points) / len(points)
+    cy = sum(p[1] for p in points) / len(points)
+    return sorted(points, key=lambda p: math.atan2(p[1] - cy, p[0] - cx))
+
+
+def classify_rim_color(image_path, uv):
+    """Classify tote box color from the top rim band inside the 4-corner uv polygon."""
+    if Image is None or ImageDraw is None or not uv or len(uv) < 4:
+        return None
+    try:
+        pts = [(float(p[0]), float(p[1])) for p in uv[:4]]
+        if not all(math.isfinite(x) and math.isfinite(y) for x, y in pts):
+            return None
+        with Image.open(image_path) as opened:
+            im = opened.convert('RGB')
+            w, h = im.size
+            ordered = _order_quad(pts)
+            cx = sum(p[0] for p in ordered) / 4.0
+            cy = sum(p[1] for p in ordered) / 4.0
+            # Sample the rim ring (70%..98% from center) to exclude adjacent boxes and hollow interior.
+            outer = [(cx + (x - cx) * 0.98, cy + (y - cy) * 0.98) for x, y in ordered]
+            inner = [(cx + (x - cx) * 0.70, cy + (y - cy) * 0.70) for x, y in ordered]
+            xs = [p[0] for p in outer]
+            ys = [p[1] for p in outer]
+            x0, y0 = max(0, int(min(xs)) - 2), max(0, int(min(ys)) - 2)
+            x1, y1 = min(w, int(max(xs)) + 2), min(h, int(max(ys)) + 2)
+            if x1 - x0 < 8 or y1 - y0 < 8:
+                return None
+            crop = im.crop((x0, y0, x1, y1))
+            mask = Image.new('L', crop.size, 0)
+            draw = ImageDraw.Draw(mask)
+            draw.polygon([(x - x0, y - y0) for x, y in outer], fill=255)
+            draw.polygon([(x - x0, y - y0) for x, y in inner], fill=0)
+            crop_s = crop.resize((96, 96)).convert('HSV')
+            mask_s = mask.resize((96, 96), Image.NEAREST)
+            hsv_px = crop_s.get_flattened_data() if hasattr(crop_s, 'get_flattened_data') else crop_s.getdata()
+            m_px = mask_s.get_flattened_data() if hasattr(mask_s, 'get_flattened_data') else mask_s.getdata()
+    except (OSError, ValueError, TypeError):
+        return None
+    counts = Counter()
+    total = 0
+    for (hv, sv, vv), mv in zip(hsv_px, m_px):
+        if mv < 128:
+            continue
+        total += 1
+        if 22 <= hv <= 50 and sv >= 90 and vv >= 65:
+            counts['黄色'] += 1
+        elif 140 <= hv <= 185 and sv >= 165 and vv >= 50:
+            counts['蓝色'] += 1
+        elif (hv >= 205 or hv <= 18) and sv >= 42 and vv >= 115:
+            counts['粉色'] += 1
+        elif sv < 62 or (135 <= hv <= 185 and sv < 150):
+            if vv < 58:
+                counts['黑色'] += 1
+            elif vv >= 195 and sv < 75:
+                counts['白色'] += 1
+            else:
+                counts['灰色'] += 1
+    if total < 20 or not counts:
+        return None
+    best, hits = counts.most_common(1)[0]
+    ratio = hits / total
+    return (best, round(ratio, 3)) if ratio >= 0.55 else None
+
+
+def _attempt_color(root, attempt, cache):
+    key = tuple(attempt)
+    if key in cache:
+        return cache[key]
+    result = None
+    attempt_dir = root.joinpath(*key)
+    run_file = attempt_dir / 'run.json'
+    try:
+        if run_file.is_file() and run_file.stat().st_size <= 2_000_000:
+            doc = json.loads(run_file.read_text(encoding='utf-8', errors='replace'))
+            res = doc.get('result') if isinstance(doc, dict) else None
+            if isinstance(res, dict):
+                data = res.get('data') if isinstance(res.get('data'), dict) else {}
+                ev = res.get('vision_evidence') or res.get('occupancy_evidence') or data.get('vision_evidence')
+                if isinstance(ev, dict):
+                    cands = [c for c in (ev.get('candidates') or [])
+                             if isinstance(c, dict) and c.get('passed') is True and c.get('uv')]
+                    if cands:
+                        cam_id = ev.get('camera_id') or 'head'
+                        obs = doc.get('observations') if isinstance(doc.get('observations'), list) else []
+                        rgb_name = next((o.get('rgb_file') for o in obs
+                                         if isinstance(o, dict) and o.get('camera_id') == cam_id and o.get('rgb_file')),
+                                        'head-0.jpg')
+                        img_path = attempt_dir / str(rgb_name)
+                        if img_path.is_file():
+                            result = classify_rim_color(img_path, cands[0]['uv'])
+    except (OSError, ValueError, TypeError):
+        result = None
+    cache[key] = result
+    return result
+
+
+def infer_color_hint(root, paths, cache):
+    if Image is None or not paths:
+        return {}
+    by_phase = {}
+    for parts in sorted(paths):
+        if len(parts) == 3 and parts[0] in ('hold-verification', 'grasp-selection', 'place-verification'):
+            by_phase[parts[0]] = parts
+    checks = []
+    for phase, label in (('hold-verification', '持箱复核'), ('grasp-selection', '抓取选框')):
+        if phase in by_phase:
+            detected = _attempt_color(root, by_phase[phase], cache)
+            if detected:
+                checks.append((label, detected[0], detected[1]))
+    if not checks and 'place-verification' in by_phase:
+        detected = _attempt_color(root, by_phase['place-verification'], cache)
+        if detected:
+            checks.append(('放箱复核', detected[0], detected[1]))
+    if not checks:
+        return {}
+    if len(checks) >= 2:
+        (l1, c1, r1), (l2, c2, r2) = checks[0], checks[1]
+        if c1 == c2:
+            return {'color': c1, 'message': f'自动推荐 · 来自{l1}与{l2}箱沿识别'}
+        if r1 >= 0.80 and r2 < 0.70:
+            return {'color': c1, 'message': f'自动推荐 · 来自{l1}箱沿识别'}
+        return {'message': f'{l1}（{c1}）与{l2}（{c2}）箱色不一致，请人工确认'}
+    label, color, ratio = checks[0]
+    if ratio >= 0.60:
+        return {'color': color, 'message': f'自动推荐 · 来自{label}箱沿识别'}
+    return {'message': '箱沿颜色特征不明显，请人工确认'}
+
+
+def attach_color_hints(rows, root, cache):
+    if Image is None:
+        return rows
+    for doc in rows.values():
+        hint = infer_color_hint(root, doc.get('paths') or (), cache)
+        if hint:
+            doc['color_hint'] = hint
+    return rows
+
+
 def main():
     root = Path(sys.argv[1])
     db_path = root.parents[1] / 'jobs.executions.sqlite3'
     log_dir = root.parents[1] / 'logs' / 'station'
     log_cache = {}
+    color_cache = {}
     for line in sys.stdin:
         try:
             day = date.fromisoformat(line.strip()).isoformat()
@@ -413,7 +560,8 @@ def main():
                 with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=2)) as db:
                     db.execute('BEGIN')
                     rows = snapshot(db, day, root)
-            reply = {'rows': merge_station(rows, logs)}
+            merged = attach_color_hints(merge_station(rows, logs), root, color_cache)
+            reply = {'rows': merged}
         except (OSError, ValueError, KeyError, TypeError, IndexError, sqlite3.Error) as error:
             reply = {'error': f'无法读取 PalletFlow 作业记录：{error}'}
         print(json.dumps(reply, ensure_ascii=False), flush=True)

@@ -407,3 +407,82 @@ class PalletFlowTests(unittest.TestCase):
             self.assertEqual(records[1]['outcome'], '待确认')
             self.assertIn('目标箱位料箱缺失，跳过抓取', records[1]['robot_message'])
 
+    def test_rim_band_six_colors_cross_validation_and_option_a_preservation(self):
+        from PIL import ImageDraw
+        from palletflow_feed import attach_color_hints, classify_rim_color
+
+        uv = [[100, 100], [300, 100], [300, 260], [100, 260]]
+        samples = [
+            ('黄色', (205, 185, 26), (20, 65, 175)),     # yellow rim on blue background/interior
+            ('蓝色', (20, 68, 175), (205, 185, 26)),     # blue rim on yellow background/interior
+            ('灰色', (45, 57, 89), (20, 68, 175)),       # cool-cast site grey rim on blue background
+            ('灰色', (128, 128, 128), (205, 185, 26)),   # neutral grey rim
+            ('粉色', (242, 148, 178), (20, 68, 175)),    # pink rim
+            ('黑色', (24, 24, 28), (240, 240, 240)),     # black rim on white background
+            ('白色', (236, 238, 242), (24, 24, 28)),     # white rim on black background
+        ]
+        with TemporaryDirectory() as folder:
+            base = Path(folder)
+            for idx, (expected, rim_rgb, bg_rgb) in enumerate(samples):
+                img_path = base / f'sample_{idx}.jpg'
+                im = Image.new('RGB', (400, 360), bg_rgb)
+                draw = ImageDraw.Draw(im)
+                # Draw rim box filled with rim_rgb, then overwrite hollow interior with bg_rgb
+                draw.rectangle([100, 100, 300, 260], fill=rim_rgb)
+                draw.rectangle([136, 130, 264, 230], fill=bg_rgb)
+                im.save(img_path, quality=95)
+                got = classify_rim_color(img_path, uv)
+                self.assertIsNotNone(got, f'failed for {expected}')
+                self.assertEqual(got[0], expected, f'expected {expected}, got {got}')
+
+            # Cross-validation: grasp-selection + hold-verification agree -> recommend; disagree -> conservative conflict
+            pf_root = base / 'vision_io' / 'palletflow'
+            def make_attempt(parts, rim_rgb, evidence_key):
+                d = pf_root.joinpath(*parts)
+                d.mkdir(parents=True, exist_ok=True)
+                im = Image.new('RGB', (400, 360), (240, 240, 240))
+                draw = ImageDraw.Draw(im)
+                draw.rectangle([100, 100, 300, 260], fill=rim_rgb)
+                draw.rectangle([136, 130, 264, 230], fill=(40, 40, 40))
+                im.save(d / 'head-0.jpg', quality=95)
+                run_doc = {
+                    'observations': [{'camera_id': 'head', 'rgb_file': 'head-0.jpg'}],
+                    'result': {evidence_key: {'camera_id': 'head', 'candidates': [{'id': 0, 'passed': True, 'uv': uv}]}},
+                }
+                (d / 'run.json').write_text(json.dumps(run_doc), encoding='utf-8')
+
+            make_attempt(GRASP_SEL, (20, 68, 175), 'occupancy_evidence')
+            make_attempt(HOLD_VER, (20, 68, 175), 'vision_evidence')
+            conflict_hold = ('hold-verification', DAY, '09-00-25-000003_3-2-1')
+            make_attempt(conflict_hold, (205, 185, 26), 'vision_evidence')
+
+            docs = {
+                '09-00-01-000001_pf_' + 'a' * 32: {'started_at': f'{DAY}T09:00:01+08:00', 'task': {'task_id': 'A-B-0001'},
+                                                    'pick': {'status': '成功'}, 'place': {'status': '成功'},
+                                                    'paths': [GRASP_SEL, HOLD_VER]},
+                '09-00-02-000001_pf_' + 'b' * 32: {'started_at': f'{DAY}T09:00:02+08:00', 'task': {'task_id': 'A-B-0002'},
+                                                    'pick': {'status': '成功'}, 'place': {'status': '成功'},
+                                                    'paths': [GRASP_SEL, conflict_hold]},
+            }
+            cache = {}
+            attach_color_hints(docs, pf_root, cache)
+            k1, k2 = sorted(docs)
+            self.assertEqual(docs[k1]['color_hint']['color'], '蓝色')
+            self.assertIn('持箱复核与抓取选框', docs[k1]['color_hint']['message'])
+            self.assertNotIn('color', docs[k2]['color_hint'])
+            self.assertIn('不一致', docs[k2]['color_hint']['message'])
+
+            # Option A guarantee: ingest stores suggested_color without overwriting record.color
+            store = Store(base / 'store')
+            store.ingest(DAY, [source_record(DAY, k, v) for k, v in docs.items()])
+            rows = store.rows(DAY)
+            self.assertEqual(rows[0]['color'], '未知')
+            self.assertEqual(rows[0]['suggested_color'], '蓝色')
+            # Once tester manually saves '粉色', subsequent ingest never overwrites saved color
+            store.save({**rows[0], 'color': '粉色', 'outcome': '放置成功'}, rows[0]['id'])
+            store.ingest(DAY, [source_record(DAY, k, v) for k, v in docs.items()])
+            updated = store.rows(DAY)[0]
+            self.assertEqual(updated['color'], '粉色')
+            self.assertEqual(updated['suggested_color'], '蓝色')
+
+

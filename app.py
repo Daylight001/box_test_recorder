@@ -258,7 +258,10 @@ class Application:
             row = next((x for x in rows if x['id']==rid),None)
             if row is None:
                 raise ValueError('找不到该记录')
-            return {'record':row,'color_hint':photo_color_hint(self.store,row),
+            hint = ({'color': row['suggested_color'], 'message': row.get('color_hint') or '自动推荐 · 来自机器人视觉识别', 'source': 'palletflow'}
+                    if row.get('suggested_color')
+                    else ({'message': row['color_hint'], 'source': 'palletflow'} if row.get('color_hint') else photo_color_hint(self.store, row)))
+            return {'record':row,'color_hint':hint,
                     'candidates':candidates(rows,row) if not row['source'] else []}
         raise FileNotFoundError
 
