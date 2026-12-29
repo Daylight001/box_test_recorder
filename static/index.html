@@ -42,11 +42,13 @@
     <div class="daybar-left">
       <label class="inline-field" for="day"><span class="field-caption">日期</span><input id="day" type="date" required></label>
       <div class="day-info"><strong id="day-info">正在打开记录…</strong><small id="robot-info"></small></div>
-      <div class="scope-controls" aria-label="统计阶段范围">
-        <label class="inline-field"><span class="field-caption">阶段范围</span><select id="phase_scope"><option value="all">全部阶段</option><option value="single">单个阶段</option><option value="range">阶段区间</option></select></label>
+      <div class="scope-controls" aria-label="统计范围">
+        <label class="inline-field"><span class="field-caption">统计范围</span><select id="phase_scope"><option value="all">全部阶段</option><option value="single">单个阶段</option><option value="range">阶段区间</option><option value="after">指定时间之后</option><option value="time_range">指定时间区间</option></select></label>
         <label id="phase-single-wrap" class="inline-field" hidden><span class="field-caption">阶段</span><select id="phase_single_id"></select></label>
         <label id="phase-start-wrap" class="inline-field" hidden><span class="field-caption">起始</span><select id="phase_start_id"></select></label>
         <label id="phase-end-wrap" class="inline-field" hidden><span class="field-caption">结束</span><select id="phase_end_id"></select></label>
+        <label id="time-start-wrap" class="inline-field" hidden><span id="time-start-caption" class="field-caption">起始</span><input id="scope_time_start" type="time"></label>
+        <label id="time-end-wrap" class="inline-field" hidden><span class="field-caption">结束</span><input id="scope_time_end" type="time"></label>
       </div>
     </div>
     <div class="actions">

@@ -48,6 +48,8 @@ const phaseFilters = () => {
   const mode = $('phase_scope').value;
   if (mode==='single') return {phase_scope:mode,phase_start_id:$('phase_single_id').value};
   if (mode==='range') return {phase_scope:mode,phase_start_id:$('phase_start_id').value,phase_end_id:$('phase_end_id').value};
+  if (mode==='after') return {phase_scope:mode,time_start:$('scope_time_start').value};
+  if (mode==='time_range') return {phase_scope:mode,time_start:$('scope_time_start').value,time_end:$('scope_time_end').value};
   return {phase_scope:'all'};
 };
 const currentQuery = () => ({...filters(),...phaseFilters()});
@@ -254,7 +256,7 @@ function render() {
   const rate = rateParts[1] || scopeTotals['到位率'];
   const judged = Number(scopeTotals['放置成功'] || 0) + Number(scopeTotals['放置失败'] || 0);
   const ratePct = judged ? Math.round((Number(scopeTotals['放置成功'] || 0) / judged) * 10000) / 100 : 0;
-  $('kpi-scope-note').textContent = `统计范围：${state.stage_scope_label || '全部阶段'}（变更阶段范围会影响下方概况，明细筛选仅影响表格）`;
+  $('kpi-scope-note').textContent = `统计范围：${state.stage_scope_label || '全部阶段'}（变更统计范围会影响下方概况，明细筛选仅影响表格）`;
   $('kpis').innerHTML = `<div class="kpi lead"><span>正式测试放置到位率</span><strong>${html(rate)}</strong><small title="只算正式测试中已判定到位或未到位的记录">${judged ? `${scopeTotals['放置成功']} / ${judged} 判定` : '暂无已判定记录'}</small><meter class="kpi-meter" min="0" max="100" value="${ratePct}" aria-label="正式测试放置到位率"></meter></div>`
     + ['总记录','纳入统计','不计入统计','待确认','放置成功','放置失败',
       opt.record_usage ? '执行异常合计' : '执行异常'].map(key=>{
@@ -290,6 +292,9 @@ function render() {
   $('phase-single-wrap').hidden = scopeMode!=='single';
   $('phase-start-wrap').hidden = scopeMode!=='range';
   $('phase-end-wrap').hidden = scopeMode!=='range';
+  $('time-start-wrap').hidden = scopeMode!=='after' && scopeMode!=='time_range';
+  $('time-end-wrap').hidden = scopeMode!=='time_range';
+  $('time-start-caption').textContent = scopeMode==='after' ? '起始' : '开始';
   if (!$('destination').value) $('destination').value = state.directory;
   $('empty-records').hidden = Boolean(state.rows.length);
   const palletflow = state.connection.data_format === 'palletflow';
@@ -1047,17 +1052,27 @@ function reportFilters() {
   if (scope==='filtered' && !source && $('phase_scope').value!=='all') {
     const selection = phaseFilters();
     if (selection.phase_scope==='single') query.phase_id = selection.phase_start_id;
-    else {
+    else if (selection.phase_scope==='range') {
       const first = state.phases.findIndex(p=>String(p.id)===selection.phase_start_id);
       const last = state.phases.findIndex(p=>String(p.id)===selection.phase_end_id);
       if (first < 0 || last < first) throw new Error('请先选择正确的阶段区间');
       query.phase_ids = state.phases.slice(first,last+1).map(p=>p.id).join(',');
+    } else if (selection.phase_scope==='after') {
+      if (selection.time_start) query.time_start = selection.time_start;
+    } else if (selection.phase_scope==='time_range') {
+      if (selection.time_start && selection.time_end && selection.time_start > selection.time_end) {
+        throw new Error('开始时间不能晚于结束时间');
+      }
+      if (selection.time_start) query.time_start = selection.time_start;
+      if (selection.time_end) query.time_end = selection.time_end;
     }
   }
   if ($('report-omit-debug').checked) query.omit_debug = '1';
   if (source || $('report-day').value!==day() || $('report-end').value!==day()) {
     delete query.phase_id;
     delete query.phase_ids;
+    delete query.time_start;
+    delete query.time_end;
   }
   return query;
 }
@@ -1289,9 +1304,25 @@ for (const button of document.querySelectorAll('[data-close]')) button.onclick =
 $('banner-connect').onclick = ()=>$('connection').click();
 $('banner-retry').onclick = guard(()=>scanDay(true));
 for (const field of document.querySelectorAll('.filter')) field.onchange = guard(load);
-$('phase_scope').onchange = guard(load);
-for (const id of ['phase_single_id','phase_start_id','phase_end_id']) $(id).onchange = guard(load);
-$('clear-filters').onclick = guard(async()=>{ document.querySelectorAll('.filter').forEach(el=>el.value=''); $('phase_scope').value='all'; await load(); });
+function syncScopeInputs() {
+  const scopeMode = $('phase_scope').value || 'all';
+  $('phase-single-wrap').hidden = scopeMode!=='single';
+  $('phase-start-wrap').hidden = scopeMode!=='range';
+  $('phase-end-wrap').hidden = scopeMode!=='range';
+  $('time-start-wrap').hidden = scopeMode!=='after' && scopeMode!=='time_range';
+  $('time-end-wrap').hidden = scopeMode!=='time_range';
+  $('time-start-caption').textContent = scopeMode==='after' ? '起始' : '开始';
+}
+$('phase_scope').onchange = guard(async()=>{
+  syncScopeInputs();
+  const mode = $('phase_scope').value;
+  if ((mode==='after' || mode==='time_range') && !$('scope_time_start').value) {
+    $('scope_time_start').focus();
+  }
+  await load();
+});
+for (const id of ['phase_single_id','phase_start_id','phase_end_id','scope_time_start','scope_time_end']) $(id).onchange = guard(load);
+$('clear-filters').onclick = guard(async()=>{ document.querySelectorAll('.filter').forEach(el=>el.value=''); $('phase_scope').value='all'; $('scope_time_start').value=''; $('scope_time_end').value=''; syncScopeInputs(); await load(); });
 $('quick-mode-tabs').onclick = guard(async event => {
   const btn = event.target.closest('[data-quick-mode]');
   if (!btn) return;
@@ -1321,7 +1352,7 @@ $('more-filters-toggle').onclick = () => {
     apply(next);
   };
 })();
-$('day').onchange = guard(async()=>{ $('phase_scope').value='all'; lastSync=null; syncRevision=null; await load();
+$('day').onchange = guard(async()=>{ $('phase_scope').value='all'; $('scope_time_start').value=''; $('scope_time_end').value=''; syncScopeInputs(); lastSync=null; syncRevision=null; await load();
   if (state.server_robot) { if (state.connection.selected) await api('/api/scan',{day:day()}); }
   else if (!shared && $('auto-scan').checked) await scanDay();
   else if (!shared) syncStatus('点击手动刷新读取所选日期'); });

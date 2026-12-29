@@ -231,9 +231,10 @@ class Application:
             rows = self.store.rows(day)
             stage_rows, stage_scope_label = phase_scope(
                 rows, periods['phases'], query.get('phase_scope') or ('single' if query.get('phase_id') else 'all'),
-                query.get('phase_start_id') or query.get('phase_id',''), query.get('phase_end_id', ''))
+                query.get('phase_start_id') or query.get('phase_id',''), query.get('phase_end_id', ''),
+                query.get('time_start', ''), query.get('time_end', ''))
             other_filters = {key:value for key,value in query.items()
-                             if key not in ('phase_scope','phase_start_id','phase_end_id','phase_id')}
+                             if key not in ('phase_scope','phase_start_id','phase_end_id','phase_id','time_start','time_end')}
             selected = filtered(stage_rows, other_filters)
             return {'day':day,'now':now(),'robot':self.connection.endpoint.host,'replay':bool(self.replay),'ssh_configured':self.connection.password is not None,
                     'connection':self.connection.public(), 'profile':self.connection.endpoint.key,

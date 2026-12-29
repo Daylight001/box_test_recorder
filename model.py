@@ -823,7 +823,7 @@ def record_usage(row):
 
 
 FILTERS = ('task_number', 'color', 'phase_id', 'phase_ids', 'issue', 'pick_method', 'place_method', 'route',
-           'excluded', 'record_usage', 'omit_debug', 'mode')
+           'excluded', 'record_usage', 'omit_debug', 'mode', 'time_start', 'time_end')
 MODES = ('放置错误', '放置成功', '放置失败', '待确认', '机器人放置失败', '机器人抓放失败', '执行异常')
 
 
@@ -847,6 +847,23 @@ def route_label(row):
     return f"{row['pick_slot'] or '未填写'} → {row['place_slot'] or '未填写'}"
 
 
+CLOCK_TIME = re.compile(r'^(\d{2}):(\d{2})(?::(\d{2}))?$')
+
+
+def _parse_clock_time(value, label, *, inclusive_end=False):
+    text = str(value or '').strip()
+    if not text:
+        return '', ''
+    match = CLOCK_TIME.fullmatch(text)
+    if not match:
+        raise ValueError(f'{label}格式无效，请使用 HH:MM')
+    hour, minute, second = int(match[1]), int(match[2]), int(match[3]) if match[3] is not None else (59 if inclusive_end else 0)
+    if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
+        raise ValueError(f'{label}超出有效时间范围')
+    display = f'{hour:02d}:{minute:02d}' if match[3] is None else f'{hour:02d}:{minute:02d}:{second:02d}'
+    return display, f'{hour:02d}:{minute:02d}:{second:02d}'
+
+
 def filtered(rows, query):
     if query.get('phase_ids'):
         ids = str(query['phase_ids']).split(',')
@@ -854,10 +871,19 @@ def filtered(rows, query):
             raise ValueError('无效的阶段范围')
         allowed = {int(value) for value in ids}
         rows = [row for row in rows if int(row['phase_id']) in allowed]
+    if query.get('time_start') or query.get('time_end'):
+        _, start_cmp = _parse_clock_time(query.get('time_start', ''), '开始时间', inclusive_end=False)
+        _, end_cmp = _parse_clock_time(query.get('time_end', ''), '结束时间', inclusive_end=True)
+        if start_cmp and end_cmp and start_cmp > end_cmp:
+            raise ValueError('开始时间不能晚于结束时间')
+        if start_cmp:
+            rows = [row for row in rows if str(row.get('occurred', ''))[11:19] >= start_cmp]
+        if end_cmp:
+            rows = [row for row in rows if str(row.get('occurred', ''))[11:19] <= end_cmp]
     if query.get('omit_debug') == '1':
         rows = [row for row in rows if row['record_usage'] != 'debug']
     for key in FILTERS:
-        if key in ('mode', 'omit_debug', 'phase_ids'):
+        if key in ('mode', 'omit_debug', 'phase_ids', 'time_start', 'time_end'):
             continue
         if query.get(key):
             wanted = '' if query[key] == '__empty__' else str(query[key])
@@ -871,11 +897,31 @@ def filtered(rows, query):
     return [r for r in rows if predicate(r)] if predicate else rows
 
 
-def phase_scope(rows, phases, mode='all', start_id='', end_id=''):
-    """Return rows in all phases, one phase, or an inclusive ordered phase range."""
+def phase_scope(rows, phases, mode='all', start_id='', end_id='', time_start='', time_end=''):
+    """Return rows in all phases, one phase, an inclusive phase range, or a time window."""
     ordered = sorted(phases, key=lambda phase: (phase['started'], phase['id']))
     if mode in ('', 'all'):
         return list(rows), '全部阶段'
+    if mode == 'after':
+        start_label, start_cmp = _parse_clock_time(time_start, '起始时间', inclusive_end=False)
+        if not start_cmp:
+            return list(rows), '指定时间之后（请选择起始时间）'
+        return [row for row in rows if str(row.get('occurred', ''))[11:19] >= start_cmp], f'{start_label} 之后'
+    if mode == 'time_range':
+        start_label, start_cmp = _parse_clock_time(time_start, '开始时间', inclusive_end=False)
+        end_label, end_cmp = _parse_clock_time(time_end, '结束时间', inclusive_end=True)
+        if not start_cmp and not end_cmp:
+            return list(rows), '指定时间区间（请选择起止时间）'
+        if start_cmp and end_cmp and start_cmp > end_cmp:
+            raise ValueError('开始时间不能晚于结束时间')
+        scoped = list(rows)
+        if start_cmp:
+            scoped = [row for row in scoped if str(row.get('occurred', ''))[11:19] >= start_cmp]
+        if end_cmp:
+            scoped = [row for row in scoped if str(row.get('occurred', ''))[11:19] <= end_cmp]
+        if start_label and end_label:
+            return scoped, f'时间区间：{start_label} 至 {end_label}'
+        return scoped, (f'{start_label} 之后' if start_label else f'{end_label} 之前')
     by_id = {str(phase['id']): index for index, phase in enumerate(ordered)}
     if mode == 'single':
         key = str(start_id or '')

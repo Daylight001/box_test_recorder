@@ -114,6 +114,34 @@ class Verification(unittest.TestCase):
         self.assertEqual((range_state['scope_totals']['总记录'],len(range_state['rows'])),(2,1))
         self.assertEqual(range_state['all_totals']['总记录'],3)
 
+    def test_time_scope_after_and_inclusive_minute_range(self):
+        app = Application(self.root/'time-scope-app',None)
+        self.addCleanup(app.jobs.shutdown)
+        phase_id = app.store.setup(DAY)['phases'][0]['id']
+        for stamp, outcome, quality in (
+            ('09:15:10', '放置成功', '到位'),
+            ('10:00:45', '放置失败', '未到位'),
+            ('11:30:00', '放置成功', '到位'),
+        ):
+            app.store.save(self.form(stamp, '05', phase_id=phase_id, outcome=outcome, quality=quality))
+
+        after_state = app.get('/api/state', {'day': DAY, 'phase_scope': 'after', 'time_start': '10:00'})
+        self.assertEqual(after_state['stage_scope_label'], '10:00 之后')
+        self.assertEqual((after_state['scope_totals']['总记录'], len(after_state['rows'])), (2, 2))
+        self.assertEqual(after_state['scope_totals']['放置成功'], 1)
+        self.assertEqual(after_state['scope_totals']['放置失败'], 1)
+
+        window_state = app.get('/api/state', {'day': DAY, 'phase_scope': 'time_range',
+                                              'time_start': '09:15', 'time_end': '10:00'})
+        self.assertEqual(window_state['stage_scope_label'], '时间区间：09:15 至 10:00')
+        # 10:00 end includes 10:00:45
+        self.assertEqual((window_state['scope_totals']['总记录'], len(window_state['rows'])), (2, 2))
+        self.assertEqual(len(filtered(app.store.rows(DAY), {'time_start': '09:15', 'time_end': '10:00'})), 2)
+        self.assertEqual(len(filtered(app.store.rows(DAY), {'time_start': '10:01'})), 1)
+        with self.assertRaisesRegex(ValueError, '开始时间不能晚于结束时间'):
+            app.get('/api/state', {'day': DAY, 'phase_scope': 'time_range',
+                                   'time_start': '11:00', 'time_end': '09:00'})
+
     def test_field_confirmation_and_link(self):
         self.fixture(TASK5,'05'); self.fixture(TASK9,'09')
         import_ = scan(self.source,DAY)
