@@ -142,6 +142,69 @@ class Verification(unittest.TestCase):
             app.get('/api/state', {'day': DAY, 'phase_scope': 'time_range',
                                    'time_start': '11:00', 'time_end': '09:00'})
 
+    def test_manual_stop_issue_classification(self):
+        cases = [
+            # 1. Step interrupted before pick (screenshot 1)
+            ({'pick': {'status': '未执行'},
+              'place': {'status': '未执行', 'result': {'message': 'advance_to_pick_work: 执行已中断；执行已停止，请检查机器人和料箱状态后再继续执行。'}},
+              'step_failed': True},
+             '执行异常', '手动停止'),
+            # 2. Interrupted during execute_pick with safe_stop (screenshot 2) -> must NOT misclassify as 抓取失败
+            ({'pick': {'status': '失败', 'result': {'message': '执行已中断'}},
+              'place': {'status': '未执行', 'result': {'message': 'execute_pick: 执行已中断；safe_stop: 工位停止失败：工位动作结束未确认'}},
+              'step_failed': True},
+             '执行异常', '手动停止'),
+            # 3. Station stop request rejected
+            ({'pick': {'status': '失败', 'result': {'code': 'EXECUTION', 'message': '抓取连续路径下发失败: 站位动作已收到停止请求'}},
+              'place': {'status': '未记录'}},
+             '执行异常', '手动停止'),
+            # 4. SDK call canceled 0x010E0023
+            ({'pick': {'status': '失败', 'result': {'code': 'EXECUTION', 'message': 'grasp path 1/5→5/5 failed: 0x010E0023: The call was canceled'}},
+              'place': {'status': '未记录'}},
+             '执行异常', '手动停止'),
+            # 5. Structured manual_stop flag from palletflow_feed even without message
+            ({'pick': {'status': '未执行'}, 'place': {'status': '未执行'}, 'manual_stop': True},
+             '执行异常', '手动停止'),
+            # 6. Non-manual safe_stop after real place failure -> 放置失败 (NOT 手动停止)
+            ({'pick': {'status': '成功'},
+              'place': {'status': '失败', 'result': {'code': 'EXECUTION', 'message': 'execute_place: 未确认放箱动作完成；safe_stop: 工位停止失败'}},
+              'step_failed': True},
+             '执行异常', '放置失败'),
+            # 7. Chassis canceled -> 底盘／导航失败
+            ({'pick': {'status': '成功'},
+              'place': {'status': '未记录', 'result': {'message': '任务在 place_adjust_waist 步骤失败：底盘任务执行失败：底盘任务已取消'}},
+              'step_failed': True},
+             '执行异常', '底盘／导航失败'),
+            # 8. Place perception failure (user screenshot: layer1 occupancy failed + STATION-POST_PROCESS)
+            ({'pick': {'status': '成功', 'result': {'message': 'ok；拆垛抓取完成'}},
+              'place': {'status': '失败', 'result': {'code': 'POST_PROCESS', 'message': '现场感知失败，请查看本次运行记录：layer1 occupancy failed: far_edge+pallet_side: 补偿前箱底已超出托盘或预留排边界；任务在 execute_place 步骤失败（STATION-POST_PROCESS）'}},
+              'step_failed': True},
+             '执行异常', '感知／复核异常'),
+            # 9. Hold verification failure -> 感知／复核异常 (beats 抓取失败)
+            ({'pick': {'status': '失败', 'result': {'code': 'POST_PROCESS', 'message': '持箱复核失败，请查看本次运行记录：箱体特征深度不足或与任务箱规不一致'}},
+              'place': {'status': '未执行'},
+              'step_failed': True},
+             '执行异常', '感知／复核异常'),
+            # 10. Empty pick slot error -> 空箱位／目标占用 (beats 抓取失败)
+            ({'pick': {'status': '部分执行', 'result': {'code': 'STATION-PICK-EMPTY', 'message': '任务在 execute_pick 步骤失败（STATION-PICK-EMPTY）：未在目标箱位检测到待抓取的箱体'}},
+              'place': {'status': '未记录'},
+              'step_failed': True},
+             '执行异常', '空箱位／目标占用'),
+            # 11. Graceful empty-skip (67 robot) must NOT become 执行异常
+            ({'pick': {'status': '成功', 'result': {'message': '目标箱位料箱缺失，跳过抓取'}},
+              'place': {'status': '未执行'},
+              'pick_empty_skipped': True},
+             '待确认', ''),
+            # 12. Pure pick failure -> 抓取失败
+            ({'pick': {'status': '失败', 'result': {'code': 'EXECUTION', 'message': 'execute_pick 步骤失败：0x010C0031: The target FSM state was not confirmed'}},
+              'place': {'status': '未执行'},
+              'step_failed': True},
+             '执行异常', '抓取失败'),
+        ]
+        for idx, (doc, expected_outcome, expected_issue) in enumerate(cases, 1):
+            rec = source_record(DAY, f'10-20-0{idx}-000000_pf_' + 'a' * 32, {'task': {'task_id': f'A-B-000{idx}'}, **doc})
+            self.assertEqual((rec['outcome'], rec['issue']), (expected_outcome, expected_issue), f'case {idx} failed: {rec}')
+
     def test_field_confirmation_and_link(self):
         self.fixture(TASK5,'05'); self.fixture(TASK9,'09')
         import_ = scan(self.source,DAY)

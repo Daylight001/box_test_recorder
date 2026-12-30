@@ -386,7 +386,7 @@ function showMachine(row) {
 function fillEditor(payload={}) {
   const row = payload.record;
   const loggedFailure = ['失败','中断'].includes(row?.pick_status) || ['失败','中断'].includes(row?.place_status);
-  const explicitFailureText = /步骤失败|\btimeout\b|timed out|exceeded its deadline|超时|手动停止|底盘任务执行失败|底盘任务已取消|(?:place|pick|transit|nav|retreat|advance)_[a-z0-9_]+:/i.test(row?.robot_message || '');
+  const explicitFailureText = /步骤失败|\btimeout\b|timed out|exceeded its deadline|0x010E0011|超时|手动停止|执行已中断|执行已停止|站位动作已收到停止请求|0x010E0023|the call was canceled|底盘任务执行失败|底盘任务已取消|现场感知失败|layer1\s+occupancy\s+failed|持箱复核失败|放箱复核失败|目标下方未检测到支撑箱|STATION-PICK-EMPTY|STATION-POST_PROCESS|STATION-PLACE-MOTION|(?:place|pick|transit|nav|retreat|advance)_[a-z0-9_]+:/i.test(row?.robot_message || '');
   robotErrorPrefill = Boolean(row?.source && !row.edited && row.outcome==='执行异常' && (loggedFailure || explicitFailureText));
   recordRevision = row?.revision;
   candidateRevisions = new Map((payload.candidates || []).map(row=>[String(row.id), row.revision]));
@@ -1912,6 +1912,9 @@ $('quick-results').onclick = event=>{
   const status=event.target.closest('[data-outcome]')?.dataset.outcome;
   if (!status) return;
   fields('outcome').value=status;
+  if (status==='放置失败' && !fields('failure_reason').value) {
+    fields('failure_reason').value = state.options.failure_reasons[0] || '放偏';
+  }
   renderQuick();
   updateLowerReview();
 };

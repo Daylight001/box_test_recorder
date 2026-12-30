@@ -19,7 +19,7 @@ PLACE_METHODS = ('双臂直放', '侧推式放')
 OUTCOMES = ('待确认', '放置成功', '放置失败', '执行异常')
 FAILURE_REASONS = ('放偏', '其他')
 PLACEMENT_QUALITY = {'放置成功': '到位', '放置失败': '未到位', '待确认': '未确认'}
-ISSUES = ('抓取失败', '放置未执行', '放置中断', '目标位置占用', '感知／定位异常', '放置后执行异常', '底盘任务执行失败', '步骤超时', '手动停止', '其他')
+ISSUES = ('手动停止', '步骤超时', '感知／复核异常', '空箱位／目标占用', '底盘／导航失败', '抓取失败', '放置失败', '其他')
 DIRECTIONS = ('前', '后', '左', '右', '多方向', '方向未记录')
 CAPTURE = re.compile(r'(?P<time>\d{2}-\d{2}-\d{2}-\d{6})_(?P<pick>\d+-\d+-\d+)_to_(?P<place>\d+-\d+-\d+)')
 SLOT = re.compile(r'[1-9]\d{0,2}-[1-9]\d{0,2}-[1-9]\d{0,2}')
@@ -108,22 +108,62 @@ def source_record(day, directory, doc, unreadable=False):
     failed_step = bool(doc.get('step_failed')) or bool(
         re.search(r'(?:execute_(?:pick|place)|[a-z][a-z0-9_]*)\s*步骤失败', robot_message, re.IGNORECASE))
     explicit_timeout = bool(
-        re.search(r'步骤.{0,12}超时|\btimeout\b|timed out|exceeded its deadline', robot_message, re.IGNORECASE))
-    explicit_stop = bool(re.search(r'手动停止|manual(?:ly)?[_ -]?stop', robot_message, re.IGNORECASE))
-    explicit_chassis = bool(re.search(r'底盘任务执行失败|底盘任务已取消', robot_message, re.IGNORECASE))
-    pick_failed = pick_status == '失败' or pick_code == 'STATION-PICK-EMPTY' or bool(
-        re.search(r'execute_pick\s*步骤失败', robot_message, re.IGNORECASE))
+        re.search(r'步骤.{0,12}超时|\btimeout\b|timed out|exceeded its deadline|0x010E0011', robot_message, re.IGNORECASE))
+    explicit_stop = (
+        bool(doc.get('manual_stop'))
+        or pick_status == '中断'
+        or place_status == '中断'
+        or bool(re.search(
+            r'手动停止|manual(?:ly)?[_ -]?stop|执行已中断|执行已停止|站位动作已收到停止请求|0x010E0023|the call was canceled',
+            robot_message,
+            re.IGNORECASE,
+        ))
+    )
+    explicit_chassis = bool(
+        re.search(r'底盘任务执行失败|底盘任务已取消|(?:nav_to_|advance_to_)[a-z0-9_]*\s*步骤失败', robot_message, re.IGNORECASE))
+    explicit_empty_or_occupied = (
+        not doc.get('pick_empty_skipped')
+        and (
+            pick_code == 'STATION-PICK-EMPTY'
+            or bool(re.search(
+                r'STATION-PICK-EMPTY|未在目标箱位检测到待抓取的箱体|目标位置占用|目标箱位(?:已被)?占用|slot.?occupied',
+                robot_message,
+                re.IGNORECASE,
+            ))
+        )
+    )
+    explicit_perception = (
+        pick_code == 'POST_PROCESS'
+        or place_code == 'POST_PROCESS'
+        or bool(re.search(
+            r'现场感知失败|感知失败|layer1\s+occupancy\s+failed|持箱复核失败|放箱复核失败|放箱后未确认箱体入槽|'
+            r'重新感知后.{0,16}没有可用路点|目标下方未检测到支撑箱|目标箱位缺少.{0,12}角点|STATION-POST_PROCESS',
+            robot_message,
+            re.IGNORECASE,
+        ))
+    )
+    pick_failed = pick_status == '失败' or bool(
+        re.search(r'execute_pick\s*步骤失败|拆垛抓取失败', robot_message, re.IGNORECASE))
+    place_failed = place_status == '失败' or bool(
+        re.search(r'execute_place\s*步骤失败|STATION-PLACE-MOTION|未确认放箱动作完成|放箱结果未确认', robot_message, re.IGNORECASE))
     confirmed_error = (pick_status in ('失败', '中断') or place_status in ('失败', '中断') or failed_step
-                       or pick_code == 'STATION-PICK-EMPTY' or explicit_timeout or explicit_stop or explicit_chassis)
+                       or explicit_timeout or explicit_stop or explicit_chassis
+                       or explicit_empty_or_occupied or explicit_perception)
     issue = ''
     if confirmed_error and explicit_stop:
         issue = '手动停止'
     elif confirmed_error and explicit_timeout:
         issue = '步骤超时'
     elif confirmed_error and explicit_chassis:
-        issue = '底盘任务执行失败'
+        issue = '底盘／导航失败'
+    elif confirmed_error and explicit_empty_or_occupied:
+        issue = '空箱位／目标占用'
+    elif confirmed_error and explicit_perception:
+        issue = '感知／复核异常'
     elif confirmed_error and pick_failed:
         issue = '抓取失败'
+    elif confirmed_error and place_failed:
+        issue = '放置失败'
     error_codes = [code for code in (pick_code, place_code) if code]
     description = robot_message
     missing_codes = [code for code in error_codes if code not in description]
@@ -598,7 +638,7 @@ class Store:
             raise ValueError('请选择现场结果')
         if fields['outcome'] != '放置失败':
             fields['direction'] = ''
-        unplaced = fields['issue'] in ('抓取失败', '放置未执行')
+        unplaced = fields['issue'] in ('抓取失败', '空箱位／目标占用', '放置未执行')
         fields['quality'] = PLACEMENT_QUALITY.get(fields['outcome'], '未放置' if unplaced else '未确认')
         fields['color'] = color_name(fields['color']) or '未知'
         fields['lower_color'] = color_name(fields['lower_color'])

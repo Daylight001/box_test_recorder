@@ -319,15 +319,17 @@ def snapshot(db, day, root):
                     actions[name] = event
                     kind = name.removeprefix('execute_')
                     paths.update(path for path in evidence_paths(event.get('result'), root) if ARCHIVE_PHASES.get(path[0]) == kind)
-                if event.get('status') in ('failed', 'interrupted') and event.get('error'):
+                if event.get('status') in ('failed', 'interrupted', 'cancelled', 'stopped') and event.get('error'):
                     errors.append(f"{name}: {str(event['error'])[:500]}")
+            step_interrupted = any(event.get('status') in ('interrupted', 'cancelled', 'stopped') for event in events)
             status = execution.get('status')
             # Job-level completion cannot establish that an individual action succeeded.
             if status in ('running', 'stopping') and execution.get('current_task_id') not in (None, task_id):
                 status = 'completed'
-            execution_failed_here = (status in ('failed', 'interrupted') and (
-                (execution.get('mode') == 'task' and execution.get('task_id') == task_id)
-                or execution.get('current_task_id') == task_id))
+            execution_here = ((execution.get('mode') == 'task' and execution.get('task_id') == task_id)
+                              or execution.get('current_task_id') == task_id)
+            execution_failed_here = status in ('failed', 'interrupted', 'cancelled', 'stopped') and execution_here
+            manual_stop = step_interrupted or (status in ('interrupted', 'cancelled', 'stopped') and execution_here)
             if execution_failed_here and execution.get('error'):
                 errors.append(str(execution['error'])[:500])
             pick, place = (operation(actions.get(name), status) for name in ('execute_pick', 'execute_place'))
@@ -348,6 +350,7 @@ def snapshot(db, day, root):
             rows[name] = {'started_at': started.isoformat(), 'task': task, 'pick': pick, 'place': place,
                           'paths': sorted(paths), 'palletflow': True, 'recording_ids': sorted(recording_ids),
                           **({'step_failed': True} if errors else {}),
+                          **({'manual_stop': True} if manual_stop else {}),
                           **({'pick_empty_skipped': True} if empty_skipped else {})}
     return rows
 

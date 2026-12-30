@@ -312,7 +312,7 @@ class PalletFlowTests(unittest.TestCase):
             self.assertIn('底盘任务执行失败', records[0]['description'])
 
             self.assertEqual(records[1]['outcome'], '执行异常')
-            self.assertEqual(records[1]['issue'], '底盘任务执行失败')
+            self.assertEqual(records[1]['issue'], '底盘／导航失败')
             self.assertIn('transit_to_place', records[1]['description'])
 
     def test_generic_tail_debug_dir_dynamic_phase_post_place_error_and_empty_skip(self):
